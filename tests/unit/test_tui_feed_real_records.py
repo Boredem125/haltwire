@@ -39,3 +39,29 @@ def test_escalated_shows_command_and_reason():
           "command": "pip install -r requirements.txt", "reason_code": "TYPOSQUAT"}
     line = _format_feed_line(ev, _effective_type(ev))
     assert "pip install -r requirements.txt" in line and "TYPOSQUAT" in line
+
+
+def test_denied_edit_shows_the_file_not_just_denied():
+    """A blocked Edit has a target but no command; the feed showed 'denied'."""
+    ev = {"event": "denied", "tool": "Edit", "command": "",
+          "target": r"D:\proj\.claude\settings.local.json", "reason_code": "WRITE_PROTECTED"}
+    line = _format_feed_line(ev, _effective_type(ev))
+    assert "settings.local.json" in line
+
+
+def test_quarantine_denial_names_the_tool_and_reason():
+    """Quarantine denials carry neither command nor target: show tool + code."""
+    ev = {"event": "denied", "tool": "Bash", "reason_code": "QUARANTINE"}
+    line = _format_feed_line(ev, _effective_type(ev))
+    assert "Bash" in line and "QUARANTINE" in line
+
+
+def test_feed_time_falls_back_to_stopped_and_unfrozen_at():
+    """tripwire_stop and unfreeze records have no `ts`; they sorted to the top
+    of the feed with --:--:-- instead of where they happened."""
+    from sandbox.tui.app import _event_ts
+
+    assert _event_ts({"event": "tripwire_stop", "stopped_at": 123.5}) == 123.5
+    assert _event_ts({"event": "unfreeze", "unfrozen_at": 99.0}) == 99.0
+    assert _event_ts({"event": "allowed", "ts": 7.0, "unfrozen_at": 99.0}) == 7.0
+    assert _event_ts({"event": "policy_version_accepted"}) == 0

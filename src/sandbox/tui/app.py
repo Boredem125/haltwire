@@ -392,6 +392,16 @@ def _effective_type(ev: dict[str, Any]) -> str:
     return etype
 
 
+def _event_ts(ev: dict[str, Any]) -> float:
+    """When the event happened. tripwire_stop and unfreeze records carry
+    `stopped_at` / `unfrozen_at` instead of `ts`; 0 when there is none."""
+    for key in ("ts", "timestamp", "stopped_at", "unfrozen_at"):
+        val = ev.get(key)
+        if isinstance(val, (int, float)) and val:
+            return float(val)
+    return 0
+
+
 def _feed_target(ev: dict[str, Any]) -> str:
     """What the action touched: command, else file name, else host."""
     if ev.get("command"):
@@ -436,17 +446,22 @@ def _format_feed_line(ev: dict[str, Any], etype: str) -> str:
             return f"{_safe(pkg, 20)} looks like {_safe(target, 20)}"
         return _safe(ev.get("command", rid), 50)
 
-    # For other events: command + reviewer, no event-type prefix
-    cmd = _safe(ev.get("command", ""), 45)
+    # For other events: what it touched + reviewer, no event-type prefix
+    what = _safe(ev.get("command", ""), 45) if ev.get("command") else _feed_target(ev)
     reviewer = ev.get("reviewer_id", "")
     parts: list[str] = []
     if rid:
         parts.append(rid)
-    if cmd:
-        parts.append(cmd)
+    if what:
+        parts.append(what)
     if reviewer:
         parts.append(f"by {reviewer}")
-    return " ".join(parts) if parts else etype
+    if parts:
+        return " ".join(parts)
+    # Nothing touched is recorded (a quarantine denial): name the tool and why.
+    tool = _safe(str(ev.get("tool", "")), 32)
+    code = str(ev.get("reason_code", ""))
+    return " ".join(p for p in (tool, _coloured_reason(code) if code else "") if p) or etype
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +1046,7 @@ class HaltwireApp(App[None]):
                     except OSError:
                         pass
 
-        events.sort(key=lambda e: e.get("ts", e.get("timestamp", 0)))
+        events.sort(key=_event_ts)
 
         # Compute stats from all events (before slicing for display)
         stats: dict[str, int] = {"allowed": 0, "denied": 0, "ai": 0}
@@ -1090,7 +1105,7 @@ class HaltwireApp(App[None]):
         lines: list[str] = []
         for ev in events:
             etype = _effective_type(ev)
-            ts = ev.get("ts", ev.get("timestamp", 0))
+            ts = _event_ts(ev)
             try:
                 ts_str = time.strftime("%H:%M:%S", time.localtime(float(ts))) if ts else "--:--:--"
             except (TypeError, ValueError, OverflowError, OSError):

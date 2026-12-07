@@ -45,7 +45,7 @@ sandbox --help
 python -m pytest -q
 ```
 
-You should see the command help and **165 passing tests**.
+You should see the command help and the test suite passing (a few POSIX-only tests are skipped on Windows).
 
 ---
 

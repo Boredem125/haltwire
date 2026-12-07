@@ -50,3 +50,11 @@ def test_approve_runs_a_queued_command(tmp_path):
     assert "exit 0" in r.output
     assert queue.status(rid) == "done"
     assert "7" in (queue._layout.out_dir / f"{rid}.txt").read_text()
+
+
+def test_init_prints_the_pinned_reviewer(tmp_path):
+    """README promises `init` prints `reviewer:`; the pin is written earlier in
+    init (policy baseline), so the line was skipped on every run."""
+    r = CliRunner().invoke(cli, ["init", str(tmp_path), "--no-claude"])
+    assert r.exit_code == 0, r.output
+    assert "reviewer:" in r.output
