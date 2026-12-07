@@ -73,3 +73,18 @@ def test_old_version_is_recoverable_from_pointer(layout):
     rel = ptr.split("Old copy:")[1].strip()
     old_blob = layout.root / rel
     assert old_blob.read_text() == "original\n"
+
+
+def test_restore_brings_back_the_original_after_an_absolute_path_edit(layout):
+    """Claude Code sends absolute file paths; the journal tells the user to run
+    `sandbox restore "app.py"`, so that command must find the pre-edit copy.
+    Before: "No snapshot found for app.py" (the index keys the absolute path),
+    and with the absolute path it picked the post-edit hash."""
+    from click.testing import CliRunner
+
+    from sandbox.cli.main import cli
+
+    _edit(layout, "app.py", "original\n", "rewritten by the agent\n")
+    r = CliRunner().invoke(cli, ["restore", "app.py", str(layout.root)])
+    assert r.exit_code == 0, r.output
+    assert (layout.root / "app.py").read_text() == "original\n"

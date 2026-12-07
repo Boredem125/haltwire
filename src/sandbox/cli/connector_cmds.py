@@ -374,11 +374,16 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, agy: bool, gemini:
         from sandbox.connector.signing import _load_or_create_key
 
         _lay = _FolderLayout(result["root"])
+        _who = _default_reviewer()
         if not _kh.read_pins(_lay):
-            _who = _default_reviewer()
             _key = _load_or_create_key(_lay, _who)
             _kh.write_pin(_lay, _who, bytes(_key.verify_key).hex())
+        # The policy baseline may already have pinned the reviewer; say who it is either way.
+        _pinned = sorted(r for r in _kh.read_pins(_lay) if _kh.get_pinned_key(_lay, r))
+        if _who in _pinned:
             click.echo(f"  reviewer: {_who} (pinned: in watch, press u and type {_who} to unfreeze)")
+        elif _pinned:
+            click.echo(f"  reviewer: {', '.join(_pinned)} (pinned)")
     except Exception as exc:  # noqa: BLE001 - init must still succeed
         click.echo(f"  reviewer: not pinned ({exc}); run `keys pin <your-name>`", err=True)
     click.echo(f"  hook:     {result['stub']}")
@@ -1359,7 +1364,17 @@ def restore_cmd(rel_path: str, path: str, sha: str, dry_run: bool) -> None:
                     if line.strip():
                         try:
                             rec = json.loads(line)
-                            if rec.get("rel_path") == rel_path and rec.get("verdict") != "deleted":
+                            # The hooks key the index by the path the agent sent
+                            # (absolute for Claude Code), so compare resolved paths.
+                            # Only pre-edit snapshots carry `original_hash`; the
+                            # post-edit "finalize" record holds the new content.
+                            cand = rec.get("abs_path") or rec.get("rel_path") or ""
+                            if not cand or not rec.get("original_hash"):
+                                continue
+                            cand_path = Path(cand)
+                            if not cand_path.is_absolute():
+                                cand_path = Path(layout.root) / cand_path
+                            if cand_path.resolve() == abs_path:
                                 target_sha = rec.get("sha256", "")
                                 if target_sha:
                                     break
