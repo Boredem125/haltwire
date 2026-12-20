@@ -20,3 +20,9 @@ def _isolated_key_home(tmp_path_factory, monkeypatch):
     """M1 T2 (ADR 0007): signing keys live in a key home outside every workspace. Point it at a
     per-test directory so no test writes the real user directory. Sets only SANDBOX_KEY_HOME."""
     monkeypatch.setenv("SANDBOX_KEY_HOME", str(tmp_path_factory.mktemp("keyhome")))
+
+
+@pytest.fixture(autouse=True)
+def _notify_off(monkeypatch):
+    """Suppress desktop notifications in every test so pop-ups never fire."""
+    monkeypatch.setenv("HALTWIRE_NOTIFY", "off")

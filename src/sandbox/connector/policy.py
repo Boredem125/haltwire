@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from typing import Any
+
 from pydantic import BaseModel, Field, field_validator
 
 # Verdicts a trigger can carry — a four-state enum, not a boolean. `observe`
@@ -21,7 +23,7 @@ VERDICTS = ("allow", "observe", "escalate", "deny")
 # Non-removable protections re-injected on every load.
 _PROTECT_WRITE_GLOBS = (".sandbox/**", ".git/**", ".mcp.json", ".claude/settings*.json",
                         "**/.mcp.json", "**/.claude/settings*.json",
-                        ".agents/**", ".gemini/**")
+                        ".agents/**", ".gemini/**", ".codex/**")
 _PROTECT_SHELL_PATTERNS = (r"\.sandbox",)
 
 
@@ -352,6 +354,19 @@ class FolderPolicy(BaseModel):
     environment: str | None = None
     # Ordered glob -> level rules; empty = no classification (today's behaviour).
     classification: list[ClassificationRule] = Field(default_factory=list)
+    # 0.1.7: when true, escalated calls that meet the native-prompt criteria are
+    # returned as permissionDecision "ask" so Claude shows its own Yes/No prompt.
+    # None means the key is omitted from model_dump() so the hash of policies
+    # approved before 0.1.7 does not change. Effective value: on only when the
+    # folder is unversioned; off when versioned.
+    native_prompt: bool | None = Field(default=None, exclude=True)
+
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        """Override to include native_prompt only when it is not None."""
+        data = super().model_dump(**kwargs)
+        if self.native_prompt is not None:
+            data["native_prompt"] = self.native_prompt
+        return data
 
     @field_validator("fail_mode", mode="before")
     @classmethod

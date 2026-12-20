@@ -454,6 +454,7 @@ def init(
     if not layout.policy_file.exists():
         policy = default_policy()
         policy.auto_allow = auto_allow
+        policy.native_prompt = True
         save_policy(policy, layout.policy_file)
 
     # session.json — capture the absolute interpreter + package src.
@@ -1038,6 +1039,17 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     }
     ups.insert(0, ups_entry)
 
+    # PostToolUseFailure: the same stub, so a call that fails is scanned and
+    # recorded like one that succeeds.
+    ptuf = hooks.setdefault("PostToolUseFailure", [])
+    ptuf[:] = [h for h in ptuf if not h.get(_MARKER)]
+    ptuf_entry = {
+        _MARKER: True,
+        "matcher": "*",
+        "hooks": [_hook(post_stub, 120)],
+    }
+    ptuf.insert(0, ptuf_entry)
+
     target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     return target
 
@@ -1074,7 +1086,7 @@ def uninstall(root: str | Path, *, keep_data: bool = False) -> dict[str, Any]:
             continue
         hooks = existing.get("hooks", {})
         changed = False
-        for event in ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit"):
+        for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "UserPromptSubmit"):
             entries = hooks.get(event, [])
             kept = [h for h in entries if not h.get(_MARKER)]
             if len(kept) != len(entries):

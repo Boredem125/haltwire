@@ -99,7 +99,7 @@ moves keys to an HSM/smartcard and the control plane out of the workspace.
 
 - Pinned MCP major version to avoid the 2.x `FastMCP→MCPServer` breaking rename.
 - No install-time code execution beyond standard `pip install -e`.
-- Tests (183) run offline; no test reaches the network.
+- Tests run offline; no test reaches the network.
 
 ## Reporting
 

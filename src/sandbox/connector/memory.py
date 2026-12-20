@@ -1,10 +1,13 @@
 """Remembered decisions — per-session approvals so a human isn't re-prompted.
 
-Stored in ``.sandbox/state/remembered.json``, keyed by the current
-``session_id``. When the session changes, the whole store is invalidated —
-"remember for a session" literally. This is deliberately *not* persistent:
-persistent grants belong in ``policy.json`` allowlists (``--persist``), which
-are git-diffable and survive restarts.
+Stored in ``.sandbox/state/remembered.json``, one list of entries per *agent*
+session id (the ``session_id`` the agent sends with each hook call). An approval
+remembered for one agent session never applies to another one, even in the same
+folder. This is deliberately *not* persistent: persistent grants belong in
+``policy.json`` allowlists, which are versioned and signed.
+
+Files written before 0.1.7 were keyed to the folder, not to an agent session.
+Their entries are ignored, so the worst case after an upgrade is one more prompt.
 
 Scopes:
 
@@ -12,7 +15,9 @@ Scopes:
 * ``command`` — an exact shell command string
 * ``prefix``  — the first **two** tokens of a shell command (e.g. ``npm run``);
                 one token (``git``) is refused — that is how ``git push --force``
-                gets silently auto-approved
+                gets silently auto-approved. It never matches a command that
+                chains, pipes, redirects or substitutes: ``npm run x && curl y``
+                is not covered by ``npm run``
 * ``dir``     — a directory subtree (for read/write-outside)
 * ``host``    — a network host
 
@@ -25,35 +30,148 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 _VALID_SCOPES = {"once", "command", "prefix", "dir", "host"}
 
+# Calls that always face a human, whatever was approved before. hook_eval checks
+# this when a call arrives; session_refusal checks it when a human approves.
+NEVER_REMEMBER = frozenset({
+    "TYPOSQUAT", "AI_INTENT", "CANARY_TAINT", "EXFIL", "TRIPWIRE", "QUARANTINE",
+    "WORKSPACE_RUNNER", "MONEY_FLOOR",
+})
+
+# Agent sessions kept in the file; the least recently approved ones are dropped.
+MAX_SESSIONS = 50
+
+# Any of these can make one command line do more than its first two words say.
+_COMPOUND_CHARS = frozenset(";&|<>`$(){}\n\r")
+
+
+# Programs that run or apply something defined in project files the agent can
+# change later: the command text stays the same, what it does not.
+_PROJECT_DRIVEN = frozenset("""
+    make gmake nmake cmake ninja just task rake ant gradle gradlew mvn mvnw bazel buck sbt lein
+    npm npx pnpm pnpx yarn bun bunx deno corepack turbo nx lerna grunt gulp vite webpack tsc jest
+    pip pip3 pipx uv uvx poetry pdm hatch tox nox pytest conda mamba pre-commit husky
+    cargo go dotnet msbuild nuget swift xcodebuild flutter dart mix rebar3 composer php artisan
+    bundle bundler gem ruby perl lua python python3 py node ts-node tsx r rscript julia java
+    bash sh zsh dash fish ksh pwsh powershell cmd wsl env xargs eval exec source nohup sudo su
+    docker-compose podman-compose podman buildah skaffold tilt helm helmfile kustomize
+    terraform tofu terragrunt pulumi ansible ansible-playbook vagrant packer serverless sls cdk sam
+    vercel netlify wrangler fly flyctl heroku firebase act direnv mise asdf ssh
+""".split())
+# For these only the listed subcommands are independent of project files.
+_SAFE_SUBCOMMANDS = {
+    "docker": frozenset({"ps", "logs", "images", "inspect", "version", "info", "stats", "top",
+                         "--version", "--help"}),
+    # commit, push, merge, checkout... run hooks (.husky/ is an ordinary folder).
+    "git": frozenset({"fetch", "ls-remote", "status", "log", "diff", "show"}),
+    "kubectl": frozenset({"get", "describe", "logs", "top", "version"}),
+}
+
+
+def _depends_on_project_files(command: str, root: str) -> bool:
+    """True if a later change in the folder could change what *command* does.
+
+    Looks at every word, not only the first, so a wrapper or a chained command
+    does not hide one. It errs toward True: the cost is one more approval.
+    """
+    words = [w.strip("\"'") for w in re.split(r"[\s;&|()<>`{}=,]+", command)]
+    words = [w for w in words if w]
+    for i, word in enumerate(words):
+        name = re.split(r"[\\/]", word)[-1].lower()
+        name = re.sub(r"\.(exe|cmd|bat|ps1|sh)$", "", name)
+        if name in _PROJECT_DRIVEN or re.fullmatch(r"(python|pip|node|ruby|php|perl)[\d.]+", name):
+            return True
+        if name in _SAFE_SUBCOMMANDS and (
+                i + 1 >= len(words) or words[i + 1].lower() not in _SAFE_SUBCOMMANDS[name]):
+            return True
+        if "$" in word or "%" in word or word.startswith(("./", ".\\", "@", "~")):
+            return True
+        if root and "://" not in word:
+            try:
+                path = Path(root, word)
+                if path.exists() and path.resolve() != Path(root).resolve():
+                    return True
+            except (OSError, ValueError):
+                return True
+    return False
+
+
+def agent_session_of(rec: dict[str, Any]) -> str:
+    """The agent session an escalation record came from, or "" if it has none
+    (a request made through the MCP server carries no agent session)."""
+    agent = rec.get("agent")
+    ident = rec.get("identity")
+    return str(
+        (agent.get("agent_session_id") if isinstance(agent, dict) else "")
+        or (ident.get("session_id") if isinstance(ident, dict) else "")
+        or rec.get("session_id")
+        or ""
+    )
+
+
+def session_refusal(rec: dict[str, Any]) -> str | None:
+    """Why this request can't be approved for the whole session, or None if it can."""
+    if rec.get("requires_dual"):
+        return "it needs two reviewers"
+    code = str(rec.get("reason_code") or "")
+    if code in NEVER_REMEMBER:
+        return f"{code} requests are approved one at a time"
+    if rec.get("script") or rec.get("script_unbound"):
+        return "it runs a script, and the agent can change the script later"
+    command = str(rec.get("command") or "")
+    if command and _depends_on_project_files(command, str(rec.get("root") or "")):
+        return "it depends on project files, and the agent can change them later"
+    if rec.get("governance_violations") or rec.get("governance"):
+        return "a governance clause applies to it"
+    if not agent_session_of(rec):
+        return "the request does not name an agent session"
+    return None
+
 
 class DecisionMemory:
-    """Load/query/record remembered decisions for one session."""
+    """Load/query/record remembered decisions for one agent session."""
 
     def __init__(self, path: str | Path, session_id: str) -> None:
         self.path = Path(path)
         self.session_id = session_id or "default"
-        self._data = self._load()
+        self._entries: list[dict[str, Any]] = (
+            self._load_all().get(self.session_id, {}).get("entries", []))
 
-    def _load(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {"session_id": self.session_id, "entries": []}
+    def _load_all(self) -> dict[str, dict[str, Any]]:
+        """Every session's block; {} for a missing, broken or pre-0.1.7 file."""
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"session_id": self.session_id, "entries": []}
-        # Session changed → wipe (remember-for-a-session semantics).
-        if data.get("session_id") != self.session_id:
-            return {"session_id": self.session_id, "entries": []}
-        return data
+        except (OSError, ValueError):
+            return {}
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(sessions, dict):
+            return {}
+        return {sid: block for sid, block in sessions.items()
+                if isinstance(block, dict) and isinstance(block.get("entries"), list)}
 
     def _save(self) -> None:
+        # Re-read first: another approver may have written for another session.
+        sessions = self._load_all()
+        if self._entries:
+            sessions[self.session_id] = {"updated_at": time.time(), "entries": self._entries}
+        else:
+            sessions.pop(self.session_id, None)
+        self._write(sessions)
+
+    def _write(self, sessions: dict[str, dict[str, Any]]) -> None:
+        newest = sorted(sessions.items(), key=lambda kv: _updated(kv[1]), reverse=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps({"schema": 2, "sessions": dict(newest[:MAX_SESSIONS])}, indent=2),
+                       encoding="utf-8")
+        os.replace(tmp, self.path)
 
     # --- recording -------------------------------------------------------
     def remember(
@@ -69,20 +187,26 @@ class DecisionMemory:
             )
         entry = {"scope": scope, "value": value, "trigger": trigger, "verdict": verdict}
         # De-dup.
-        if entry not in self._data["entries"]:
-            self._data["entries"].append(entry)
+        if entry not in self._entries:
+            self._entries.append(entry)
             self._save()
 
     def forget_all(self) -> None:
-        self._data["entries"] = []
+        """Forget this session's entries."""
+        self._entries = []
         self._save()
+
+    def forget_every_session(self) -> None:
+        """Forget the entries of every agent session in the folder."""
+        self._entries = []
+        self._write({})
 
     # --- querying --------------------------------------------------------
     def recall(
         self, *, command: str = "", target_path: str = "", host: str = ""
     ) -> dict[str, Any] | None:
         """Return a matching remembered entry, or None."""
-        for entry in self._data["entries"]:
+        for entry in self._entries:
             if self._matches(entry, command, target_path, host):
                 return entry
         return None
@@ -102,10 +226,19 @@ class DecisionMemory:
         return False
 
     def entries(self) -> list[dict[str, Any]]:
-        return list(self._data["entries"])
+        return list(self._entries)
+
+
+def _updated(block: dict[str, Any]) -> float:
+    try:
+        return float(block.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _shares_prefix(command: str, prefix: str) -> bool:
+    if _COMPOUND_CHARS.intersection(command):
+        return False
     cmd_tokens = command.split()
     pre_tokens = prefix.split()
     if len(cmd_tokens) < len(pre_tokens):
@@ -120,3 +253,39 @@ def _under_dir(target_path: str, directory: str) -> bool:
         return t == d or t.startswith(d + os.sep)
     except (ValueError, OSError):
         return False
+
+
+def remember_approved(layout: Any, rec: dict[str, Any], scope: str = "command") -> tuple[bool, str]:
+    """Remember an approved escalation for the agent session that raised it.
+
+    The one path for every approver surface (CLI and watch). Call it only after
+    the approval went through. Returns (stored, message for the human).
+    """
+    if scope == "once":
+        return False, ""
+    why = session_refusal(rec)
+    if why is not None:
+        return False, f"approved once only: {why}"
+    command = str(rec.get("command") or "")
+    if scope == "prefix":
+        value = " ".join(command.split()[:2])
+    elif scope == "dir":
+        value = str(rec.get("path") or rec.get("exec_cwd") or "")
+    elif scope == "host":
+        from urllib.parse import urlparse
+
+        url = str(rec.get("url") or "")
+        try:
+            value = urlparse(url).hostname or url
+        except ValueError:
+            value = url
+    else:
+        value = command
+    if not value:
+        return False, f"approved once only: the request has no {scope} to remember"
+    try:
+        DecisionMemory(layout.remembered, agent_session_of(rec)).remember(
+            scope, value, trigger=str((rec.get("trigger") or [""])[0]))
+    except (ValueError, OSError) as exc:
+        return False, f"approved once only: {exc}"
+    return True, f"approved for this agent session ({scope}: {value})"

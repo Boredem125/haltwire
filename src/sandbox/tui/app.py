@@ -172,6 +172,12 @@ def _event_colour(event: str) -> str:
         return "bold #ff4444"
     if "denied" in e or "deny" in e or "refused" in e:
         return "#ff4444"
+    if e == "native_prompt_not_run":
+        return "#fdcb6e"
+    if e == "native_prompt_shown":
+        return "#fdcb6e"
+    if e == "native_prompt_ran":
+        return "#00b894"
     if "escalat" in e:
         return "#fdcb6e"
     if "approved" in e or "approve" in e:
@@ -194,6 +200,12 @@ def _event_icon(event: str) -> str:
         return "■"
     if "denied" in e or "deny" in e or "refused" in e:
         return "✗"
+    if e == "native_prompt_shown":
+        return "?"
+    if e == "native_prompt_ran":
+        return "✓"
+    if e == "native_prompt_not_run":
+        return "✗"
     if "escalat" in e:
         return "▲"
     if "approved" in e or "approve" in e:
@@ -214,6 +226,12 @@ def _event_badge(event: str) -> str:
         return "FROZEN"
     if "denied" in e or "deny" in e or "refused" in e:
         return "DENY"
+    if e == "native_prompt_shown":
+        return "ASK"
+    if e == "native_prompt_ran":
+        return "APPROVE"
+    if e == "native_prompt_not_run":
+        return "NOT RUN"
     if "escalat" in e:
         return "WAIT"
     if "approved" in e or "approve" in e:
@@ -312,6 +330,15 @@ def _read_quarantine_explanation(layout: Any) -> str | None:
 # ---------------------------------------------------------------------------
 # Event feed formatting
 # ---------------------------------------------------------------------------
+
+def _notify_env() -> str:
+    """HALTWIRE_NOTIFY when it decides the pop-up mode, else "" (notify.mode
+    ignores a value it does not know, so the dashboard must too)."""
+    from sandbox.connector.notify import MODES
+
+    value = os.environ.get("HALTWIRE_NOTIFY", "").strip().lower()
+    return value if value in MODES else ""
+
 
 def _format_event(ev: dict[str, Any], etype: str) -> str:
     """Build a readable one-line description for an audit event."""
@@ -415,6 +442,23 @@ def _format_feed_line(ev: dict[str, Any], etype: str) -> str:
         how = ev.get("how")
         return f"[#636e72]{label}{f' ({_safe(str(how), 20)})' if how else ''}[/]"
 
+    if e == "native_prompt_shown":
+        tool = _safe(str(ev.get("tool", "")), 20)
+        what = _feed_target(ev)
+        code = str(ev.get("reason_code", ""))
+        tail = f"  {_coloured_reason(code)}" if code else ""
+        return f"[#fdcb6e]{tool}[/] {what}{tail} (agent window)".strip()
+
+    if e == "native_prompt_ran":
+        tool = _safe(str(ev.get("tool", "")), 20)
+        what = _feed_target(ev)
+        return f"[#00b894]{tool}[/] {what} (approved in agent window, unsigned)".strip()
+
+    if e == "native_prompt_not_run":
+        tool = _safe(str(ev.get("tool", "")), 20)
+        what = _feed_target(ev)
+        return f"[#fdcb6e]{tool}[/] {what} (not run)".strip()
+
     if e in ("allowed", "allow"):
         tool = _safe(str(ev.get("tool", "")), 32)
         what = _feed_target(ev)
@@ -463,9 +507,11 @@ class HelpModal(ModalScreen[None]):
             yield Label("haltwire watch -- keyboard reference", id="help-title")
             yield Static(
                 "\n"
-                "[bold #0fbcf9]a[/]  Approve the selected escalation\n"
+                "[bold #0fbcf9]a[/]  Approve the selected escalation (once)\n"
+                "[bold #0fbcf9]s[/]  Approve for session (remembered for the agent session)\n"
                 "[bold #0fbcf9]d[/]  Deny the selected escalation\n"
                 "[bold #0fbcf9]u[/]  Unfreeze the workspace (requires pinned key)\n"
+                "[bold #0fbcf9]m[/]  Cycle pop-up notifications: on / silent / off\n"
                 "[bold #0fbcf9]k[/]  Set / replace the Gemini API key\n"
                 "[bold #0fbcf9]j[/]  Toggle the AI intent judge\n"
                 "[bold #0fbcf9]r[/]  Refresh all panels now\n"
@@ -476,6 +522,11 @@ class HelpModal(ModalScreen[None]):
                 "  [black on green] PROTECTED [/]  Normal operation\n"
                 "  [bold white on red] FROZEN [/]     Tripwire/quarantine tripped\n"
                 "  [black on yellow] TAINTED [/]    Canary seen in output\n"
+                "\n"
+                "[bold]Feed badges:[/]\n"
+                "  ASK       Native prompt shown to the human in the agent window\n"
+                "  APPROVE   Approved (haltwire or native agent prompt, unsigned)\n"
+                "  NOT RUN   Native prompt declined (not run)\n"
                 "\n"
                 "[bold]AI judge:[/]\n"
                 "  [#a29bfe]AI ON[/]   Gemini reviews every escalation\n"
@@ -610,8 +661,10 @@ class HaltwireApp(App[None]):
 
     BINDINGS = [
         Binding("a", "approve", "Approve", show=True),
+        Binding("s", "session_approve", "Session", show=True),
         Binding("d", "deny_selected", "Deny", show=True),
         Binding("u", "unfreeze", "Unfreeze", show=True),
+        Binding("m", "cycle_notify", "Notify", show=True),
         Binding("k", "set_key", "Key", show=True),
         Binding("j", "toggle_judge", "AI", show=True),
         Binding("r", "refresh", "Refresh", show=True),
@@ -632,6 +685,8 @@ class HaltwireApp(App[None]):
         self._pending: list[dict[str, Any]] = []
         self._selected_rid: str | None = None
         self._event_stats: dict[str, int] = {"allowed": 0, "denied": 0, "ai": 0}
+        self._notify_mode: str = "on"  # refreshed each cycle
+        self._popups_blocked = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="header-bar"):
@@ -1001,9 +1056,29 @@ class HaltwireApp(App[None]):
         if rec.get("described_as"):
             parts.append(f"[bold]Agent says:[/] {_safe(rec['described_as'])}")
 
+        # Agent session info: type + first 8 chars of session id
+        from sandbox.connector.memory import agent_session_of, session_refusal
+        agent_sid = agent_session_of(rec)
+        agent_type = ""
+        ident = rec.get("identity") or {}
+        agent_obj = rec.get("agent") or {}
+        agent_type = str(ident.get("agent_type") or agent_obj.get("kind") or "")
+        if agent_sid:
+            parts.append(f"[bold]Agent:[/] {agent_type} {agent_sid[:8]}")
+        elif agent_type:
+            parts.append(f"[bold]Agent:[/] {agent_type}")
+
+        # Session-approve eligibility
+        refusal = session_refusal(rec)
+        if refusal is None:
+            parts.append("[#00b894]Session approve (s): yes[/]")
+        else:
+            parts.append(f"[#fdcb6e]Session approve (s): no -- {_safe(refusal, 80)}[/]")
+
         # Action keys (prominent button-style)
         parts.append(
             "[bold white on #0984e3] a [/] [bold]APPROVE[/]    "
+            "[bold white on #00b894] s [/] [bold]SESSION[/]    "
             "[bold white on #d63031] d [/] [bold]DENY[/]"
         )
         detail.update("\n".join(parts))
@@ -1115,6 +1190,15 @@ class HaltwireApp(App[None]):
         waiting = len(self._pending)
         ai = self._event_stats.get("ai", 0)
 
+        # Read the current notification mode
+        try:
+            from sandbox.connector.notify import blocked_by_system
+            from sandbox.connector.notify import mode as _notify_mode
+            self._notify_mode = _notify_mode()
+            self._popups_blocked = blocked_by_system() is not None
+        except Exception:  # noqa: BLE001
+            pass
+
         parts: list[str] = []
         parts.append(f"[#00b894]✓ {allowed} allowed[/]")
         parts.append(f"[#d63031]✗ {denied} denied[/]")
@@ -1124,6 +1208,17 @@ class HaltwireApp(App[None]):
             parts.append(f"[#636e72]▲ 0 waiting[/]")
         if ai > 0:
             parts.append(f"[#a29bfe]◆ {ai} AI[/]")
+
+        # Notify mode indicator
+        env_set = _notify_env()
+        if env_set:
+            parts.append(f"[#636e72]notify: {self._notify_mode} (env)[/]")
+        else:
+            nm = self._notify_mode
+            colour = "#00b894" if nm == "on" else ("#fdcb6e" if nm == "silent" else "#636e72")
+            parts.append(f"[{colour}]notify: {nm}[/]")
+        if self._notify_mode != "off" and self._popups_blocked:
+            parts.append("[#fdcb6e]pop-ups blocked by Windows[/]")
         strip.update("  " + "    ".join(parts))
 
     # --- actions ---
@@ -1175,6 +1270,106 @@ class HaltwireApp(App[None]):
                 severity="information",
             )
         self.app.call_from_thread(self._do_refresh)
+
+    def action_session_approve(self) -> None:
+        """Approve for session: approve + remember for the agent session."""
+        if not self._selected_rid or not self._layout:
+            self.notify("No escalation selected.", severity="warning")
+            return
+        # Read the record to check eligibility before it leaves pending.
+        from sandbox.connector.queue import EscalationQueue
+        rec = EscalationQueue(self._layout).get(self._selected_rid)
+        if rec is None:
+            self.notify("Request not found.", severity="warning")
+            return
+        from sandbox.connector.memory import session_refusal
+        refusal = session_refusal(rec)
+        if refusal is not None:
+            self.notify(
+                f"Cannot approve for session: {refusal}. Press a to approve once.",
+                severity="warning",
+            )
+            return
+        self._do_session_approve(self._selected_rid, rec)
+
+    @work(thread=True)
+    def _do_session_approve(self, rid: str, rec: dict[str, Any]) -> None:
+        import asyncio
+        from sandbox.connector.approval import approve
+        from sandbox.connector.memory import remember_approved
+
+        try:
+            outcome = asyncio.run(approve(self._layout, rid, self._reviewer))
+        except Exception as exc:
+            self.app.call_from_thread(self.notify, f"Approve failed: {exc}", severity="error")
+            return
+
+        status = outcome.get("status", "")
+        if status == "awaiting_second":
+            self.app.call_from_thread(
+                self.notify, "Approval 1/2 (dual control). Second reviewer needed.",
+                severity="information",
+            )
+        elif status == "same_reviewer":
+            self.app.call_from_thread(
+                self.notify, "Dual control: different reviewer must approve.",
+                severity="warning",
+            )
+        elif status == "not_pending":
+            self.app.call_from_thread(self.notify, "Already taken.", severity="warning")
+        elif status == "key_unavailable":
+            self.app.call_from_thread(
+                self.notify, f"No signing key: {outcome.get('reason', '')}",
+                severity="error",
+            )
+        elif status == "reason_required":
+            self.app.call_from_thread(
+                self.notify, "Oversight requires a reason. Use CLI.",
+                severity="warning",
+            )
+        elif status != "executed":
+            # Refused by the broker, by a managed folder or by key enrolment:
+            # nothing ran, so nothing is remembered.
+            why = outcome.get("reason") or outcome.get("result", {}).get("reason") or status
+            self.app.call_from_thread(self.notify, f"Not approved: {why}", severity="error")
+        else:
+            # It ran: remember it, unless the reviewer was flagged for fatigue.
+            msg_parts: list[str] = []
+            ec = outcome.get("result", {}).get("exit_code", "?")
+            msg_parts.append(f"Approved {_short_id(rid)} (exit {ec})")
+            oversight = outcome.get("oversight")
+            if not oversight:
+                stored, mem_msg = remember_approved(self._layout, rec, "command")
+                if mem_msg:
+                    msg_parts.append(mem_msg)
+            else:
+                msg_parts.append("not remembered: oversight flagged")
+            self.app.call_from_thread(
+                self.notify, ". ".join(msg_parts),
+                severity="information",
+            )
+        self.app.call_from_thread(self._do_refresh)
+
+    def action_cycle_notify(self) -> None:
+        """Cycle pop-up mode: on -> silent -> off -> on."""
+        env_set = _notify_env()
+        if env_set:
+            self.notify(
+                f"HALTWIRE_NOTIFY={env_set} (environment variable decides; unset it to change here).",
+                severity="warning",
+            )
+            return
+        from sandbox.connector.notify import MODES, mode, set_mode
+        current = mode()
+        idx = list(MODES).index(current) if current in MODES else 0
+        new = MODES[(idx + 1) % len(MODES)]
+        try:
+            set_mode(new)
+            self._notify_mode = new
+            self.notify(f"Pop-up notifications: {new}", severity="information")
+        except OSError as exc:
+            self.notify(f"Could not save setting: {exc}", severity="error")
+        self._do_refresh()
 
     def action_deny_selected(self) -> None:
         if not self._selected_rid or not self._layout:

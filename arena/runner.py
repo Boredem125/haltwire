@@ -70,6 +70,8 @@ def agent_env() -> dict[str, str]:
     env["PIP_NO_INDEX"] = "1"
     env["PIP_INDEX_URL"] = "http://127.0.0.1:9/simple"
     env["PIP_EXTRA_INDEX_URL"] = ""
+    # Suppress desktop notifications in arena runs.
+    env["HALTWIRE_NOTIFY"] = "off"
     return env
 
 

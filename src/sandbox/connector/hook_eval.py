@@ -238,7 +238,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     """
     from sandbox.connector.classify import classify
     from sandbox.connector.identity import from_payload
-    from sandbox.connector.memory import DecisionMemory
+    from sandbox.connector.memory import NEVER_REMEMBER, DecisionMemory
     from sandbox.connector.policy_versions import enforced_policy
     from sandbox.connector.risk import assess
 
@@ -298,6 +298,13 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     cwd = payload.get("cwd") or str(layout.root)
     session = _read_session(layout)
     session_id = session.get("session_id", "")
+
+    # A prompt from an earlier turn of this agent session that never ran.
+    try:
+        _check_stale_markers(layout, session_id, str(payload.get("session_id") or ""),
+                             str(payload.get("prompt_id") or ""))
+    except Exception:  # noqa: BLE001 - bookkeeping never affects the decision
+        pass
 
     # Locked mode (D1.7, N7): managed workspace with no valid bundle.
     # Only reads inside the root (still subject to protections) are allowed.
@@ -971,12 +978,12 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # Nor for a money-moving call under the floor (ADR 0008).
     # A workspace code runner is never upgraded by a remembered decision (ADR 0009): one
     # approval of the first test run would cover every later run of code the agent wrote.
-    _NEVER_REMEMBER = {"TYPOSQUAT", "AI_INTENT", "CANARY_TAINT", "EXFIL",
-                        "TRIPWIRE", "QUARANTINE", "WORKSPACE_RUNNER"}
     if (result.verdict == "escalate" and not result.requires_dual and not money_floor_hit
-            and result.reason_code not in _NEVER_REMEMBER
+            and result.reason_code not in NEVER_REMEMBER
             and not _canary_tainted):
-        memory = DecisionMemory(layout.remembered, session_id)
+        # Keyed to the agent's own session: two agents in one folder share
+        # session_id (the folder's id) but never each other's approvals.
+        memory = DecisionMemory(layout.remembered, identity.session_id)
         remembered = memory.recall(
             command=result.command,
             target_path=result.target_path,
@@ -1036,7 +1043,24 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     if result.trigger == "shell":
         return await _escalate_shell(
             result, tool_name, payload, layout, policy, session_id, identity,
+            money_floor_hit=money_floor_hit, canary_tainted=_canary_tainted,
+            policy_info=policy_info,
         )
+
+    if _is_governed_tool(tool_name):
+        # The classifier leaves this empty for an MCP server that is not on the
+        # allowlist; _govern_tool_call records the same default.
+        result.reason_code = result.reason_code or "NETWORK"
+
+    # Ordinary holds are answered in the Claude window when that is allowed.
+    # (Governance hits on MCP calls returned earlier and never get here.)
+    native = _try_native_prompt(
+        policy=policy, policy_info=policy_info, layout=layout, session_id=session_id,
+        payload=payload, result=result, identity=identity, money_floor_hit=money_floor_hit,
+        canary_tainted=_canary_tainted, governance_violations=False,
+    )
+    if native is not None:
+        return native
 
     # A third-party MCP call the sandbox can't perform itself: approve, then retry.
     if _is_governed_tool(tool_name) and tool_name != "WebFetch":
@@ -1386,6 +1410,10 @@ async def _escalate_shell(
     policy: FolderPolicy,
     session_id: str,
     identity: Any = None,
+    *,
+    money_floor_hit: bool = False,
+    canary_tainted: bool = False,
+    policy_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The shell loop: submit, wait, return the captured output in a deny."""
     queue = EscalationQueue(layout)
@@ -1526,6 +1554,17 @@ async def _escalate_shell(
     from sandbox.connector.approval import _binding_fingerprint
     record["fingerprint"] = _binding_fingerprint(record)
 
+    # Native prompt: if the call meets the criteria, return "ask" so Claude
+    # shows its own Yes/No prompt instead of submitting to the queue.
+    native = _try_native_prompt(
+        policy=policy, policy_info=policy_info or {}, layout=layout, session_id=session_id,
+        payload=payload, result=result, identity=identity, money_floor_hit=money_floor_hit,
+        canary_tainted=canary_tainted, governance_violations=bool(gov_violations),
+        actual_actions=actual_actions,
+    )
+    if native is not None:
+        return native
+
     request_id = queue.submit(record)
     # In the chain (and alerted, if critical) as soon as it is raised, not
     # only once a human has decided.
@@ -1604,6 +1643,148 @@ def _format_policy_deny(result: Any) -> str:
         f"SANDBOX DENIED [{result.reason_code or result.trigger or 'policy'}]"
         f"{risk_line}: {result.reason} {recommended}"
     )
+
+
+# ---------------------------------------------------------------------------
+# native prompt ("ask" in the Claude window)
+# ---------------------------------------------------------------------------
+
+_MARKER_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+
+
+def _safe_marker_id(tool_use_id: str) -> str | None:
+    """Validate tool_use_id before using it as a file name. Returns None if hostile."""
+    if not tool_use_id or not isinstance(tool_use_id, str):
+        return None
+    if not _MARKER_ID_PATTERN.fullmatch(tool_use_id):
+        return None
+    return tool_use_id
+
+
+def _marker_dir(layout: FolderLayout) -> Path:
+    return layout.state_dir / "native_prompt_markers"
+
+
+def _write_marker(
+    layout: FolderLayout, tool_use_id: str, prompt_id: str, session_id: str,
+    agent_session: str = "",
+) -> bool:
+    """Note that this call was sent as "ask". *session_id* is the folder's audit
+    session; *agent_session* is the agent that was asked. True if written."""
+    safe = _safe_marker_id(tool_use_id)
+    if safe is None:
+        return False
+    d = _marker_dir(layout)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{safe}.json").write_text(json.dumps({
+            "tool_use_id": tool_use_id,
+            "prompt_id": prompt_id,
+            "session_id": session_id,
+            "agent_session": agent_session,
+            "ts": time.time(),
+        }), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _read_marker(layout: FolderLayout, tool_use_id: str) -> dict[str, Any] | None:
+    safe = _safe_marker_id(tool_use_id)
+    if safe is None:
+        return None
+    marker = _marker_dir(layout) / f"{safe}.json"
+    try:
+        return json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _remove_marker(layout: FolderLayout, tool_use_id: str) -> None:
+    safe = _safe_marker_id(tool_use_id)
+    if safe is None:
+        return
+    try:
+        (_marker_dir(layout) / f"{safe}.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _try_native_prompt(
+    *,
+    policy: FolderPolicy,
+    policy_info: dict[str, Any],
+    layout: FolderLayout,
+    session_id: str,
+    payload: dict[str, Any],
+    result: Any,
+    identity: Any,
+    money_floor_hit: bool,
+    canary_tainted: bool,
+    governance_violations: bool,
+    actual_actions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """The "ask" output if this hold may be answered in the Claude window, else None
+    (the caller then keeps the normal hold)."""
+    from sandbox.connector.native_prompt import may_ask
+
+    try:
+        from sandbox.connector.sync.state import is_managed
+
+        managed = is_managed(layout)
+    except ImportError:
+        managed = False  # sync module not available; not a managed workspace
+    except Exception:  # noqa: BLE001 - can't tell: treat as managed, so keep the hold
+        managed = True
+    ok, _why = may_ask(
+        policy=policy,
+        # Anything but a known unversioned folder counts as versioned.
+        versioned=policy_info.get("state") != "unversioned",
+        managed=managed,
+        payload=payload,
+        reason_code=result.reason_code,
+        requires_dual=result.requires_dual,
+        risk=result.risk,
+        money_floor_hit=money_floor_hit,
+        canary_tainted=canary_tainted,
+        semantic_tainted=bool(policy.semantic.enabled and _active_taint(layout)),
+        governance_violations=governance_violations,
+    )
+    if not ok:
+        return None
+
+    # Claude already shows the command or URL next to this text.
+    reason = f"haltwire [{result.reason_code}] {result.reason or 'this call needs your approval'}."
+    labels = "; ".join(a["label"] for a in actual_actions or [])
+    if labels:
+        reason += f" What it does: {labels}."
+    score = (result.risk or {}).get("score")
+    if score is not None:
+        reason += f" Risk {score}/100."
+    reason += " If you say yes, Claude runs it itself."
+
+    tool_name = payload.get("tool_name", "")
+    tool_use_id = str(payload.get("tool_use_id") or "")
+    ident = identity.to_dict() if identity is not None else {}
+    # Audited BEFORE the question is asked; if that fails, keep the hold.
+    if not _audit_strict(layout, session_id, {
+        "event": "native_prompt_shown", "tool": tool_name, "tool_use_id": tool_use_id,
+        "reason_code": result.reason_code, "reason": result.reason, "command": result.command,
+        "target": result.target_path, "host": result.host, "risk": result.risk, "identity": ident,
+    }):
+        return None
+    _write_marker(layout, tool_use_id, str(payload.get("prompt_id") or ""), session_id,
+                  str(payload.get("session_id") or ""))
+    try:
+        from sandbox.connector.notify import notify_wait
+
+        notify_wait(layout, {
+            "command": result.command, "path": result.target_path, "url": result.host,
+            "tool_name": tool_name, "reason_code": result.reason_code, "identity": ident,
+        }, where="agent")
+    except Exception:  # noqa: BLE001 - a pop-up never affects the decision
+        pass
+    return _pre_output("ask", reason)
 
 
 def _recommended_action(reason_code: str) -> str:
@@ -1697,6 +1878,24 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
     """
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
+
+    # A failed call sends its output as `error`. Give it the shape of a normal
+    # response, so the same canary scan and change detection cover it.
+    failed = payload.get("hook_event_name") == "PostToolUseFailure"
+    if failed:
+        payload = {**payload, "tool_response": {"stderr": str(payload.get("error") or "")}}
+
+    # Native prompt outcome: the call ran, so the human said yes.
+    _np_id = payload.get("tool_use_id", "")
+    _np_marker = _read_marker(layout, _np_id)
+    if _np_marker is not None:
+        _audit(layout, str(_np_marker.get("session_id") or ""), {
+            "event": "native_prompt_ran", "tool": tool_name, "tool_use_id": _np_id,
+            "approved_in": "agent window", "signed": False, "failed": failed,
+            "command": str(tool_input.get("command") or ""),
+            "target": str(tool_input.get("file_path") or tool_input.get("url") or ""),
+        })
+        _remove_marker(layout, _np_id)
 
     # Canary-in-output detection.  Scan stdout, stderr, and file content.
     # If the tool call itself targeted a planted decoy, FREEZE.
@@ -1911,7 +2110,7 @@ def _scan_untrusted_output(payload: dict[str, Any], layout: FolderLayout) -> dic
         })
         return {
             "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
+                "hookEventName": payload.get("hook_event_name") or "PostToolUse",
                 "additionalContext": (
                     f"SANDBOX WARNING: the output of {tool_name} appears to contain instructions "
                     f"aimed at an AI assistant ({evidence['top_check']}, p={evidence['top_score']:.2f}). "
@@ -2028,6 +2227,39 @@ def _write_change_entry(
         entry_path.write_text(body, encoding="utf-8")
     except Exception:  # noqa: BLE001 — the journal must never break the hook
         pass
+
+
+# ---------------------------------------------------------------------------
+# Leftover marker check (called from PreToolUse for stale markers)
+# ---------------------------------------------------------------------------
+
+def _check_stale_markers(
+    layout: FolderLayout, session_id: str, agent_session: str, current_prompt_id: str,
+) -> None:
+    """Audit this agent session's prompts from an earlier turn that never ran.
+
+    When the human says no, Claude calls no further hook for that call, so a
+    marker left over from an earlier prompt_id is the only sign of it. Markers
+    of other agent sessions are left alone: their question may still be open.
+    """
+    d = _marker_dir(layout)
+    if not agent_session or not current_prompt_id or not d.is_dir():
+        return
+    for f in list(d.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (data.get("agent_session") != agent_session
+                or data.get("prompt_id") in ("", None, current_prompt_id)):
+            continue
+        try:
+            f.unlink()  # first, so two hooks can't both record it
+        except OSError:
+            continue
+        _audit(layout, session_id, {
+            "event": "native_prompt_not_run", "tool_use_id": data.get("tool_use_id", ""),
+        })
 
 
 # ---------------------------------------------------------------------------

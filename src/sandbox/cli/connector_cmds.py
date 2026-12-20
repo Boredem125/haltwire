@@ -1046,53 +1046,16 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
     if rec.get("reason_code") == "WORKSPACE_RUNNER" and remember != "once":
         click.echo("Note: --remember does not apply to workspace code runners (ADR 0009); "
                    "this approval covers this one call only.")
-    elif not rec.get("requires_dual") and not oversight:
-        _remember_decision(layout, rec, remember)
+    elif status == "executed" and not rec.get("requires_dual") and not oversight:
+        from sandbox.connector.memory import remember_approved
+        stored, msg = remember_approved(layout, rec, remember)
+        if msg:
+            click.echo(f"  ({msg})")
     result = outcome["result"]
     if rec.get("kind") == "tool_call":
         click.echo(f"Approved {request_id}: the agent may retry this exact call once.")
     else:
         click.echo(f"Approved and executed {request_id} (exit {result.get('exit_code')}).")
-
-
-def _remember_decision(layout, rec: dict, scope: str) -> None:
-    """Record a remembered decision from an approved escalation record."""
-    if scope == "once":
-        return
-    import json as _json
-
-    from sandbox.connector.memory import DecisionMemory
-
-    session = {}
-    try:
-        session = _json.loads(layout.session_file.read_text(encoding="utf-8"))
-    except (OSError, _json.JSONDecodeError):
-        pass
-
-    command = rec.get("command", "")
-    value = command
-    if scope == "prefix":
-        value = " ".join(command.split()[:2])
-    elif scope == "dir":
-        value = rec.get("path", "") or rec.get("exec_cwd", "")
-    elif scope == "host":
-        value = rec.get("url", "")
-        try:
-            from urllib.parse import urlparse
-
-            value = urlparse(value).hostname or value
-        except ValueError:
-            pass
-
-    if not value:
-        return
-    try:
-        DecisionMemory(layout.remembered, session.get("session_id", "")).remember(
-            scope, value, trigger=(rec.get("trigger") or [""])[0]
-        )
-        click.echo(f"  (remembered: {scope} → {value})")
-    except ValueError as e:
-        click.echo(f"  (not remembered: {e})")
 
 
 @click.command("deny")
@@ -1783,9 +1746,7 @@ def policy_set_trigger(trigger: str, verdict: str, path: str) -> None:
 @policy_group.command("forget")
 @click.argument("path", default=".")
 def policy_forget(path: str) -> None:
-    """Clear all remembered (session-scoped) decisions."""
-    import json as _json
-
+    """Clear all remembered (session-scoped) decisions for every agent session."""
     from sandbox.connector.layout import FolderLayout
     from sandbox.connector.memory import DecisionMemory
 
@@ -1794,15 +1755,10 @@ def policy_forget(path: str) -> None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
 
-    session = {}
-    try:
-        session = _json.loads(layout.session_file.read_text(encoding="utf-8"))
-    except (OSError, _json.JSONDecodeError):
-        pass
-
-    memory = DecisionMemory(layout.remembered, session.get("session_id", ""))
-    memory.forget_all()
-    click.echo("Cleared remembered decisions.")
+    # Clear every agent session, not just the current one.
+    memory = DecisionMemory(layout.remembered, "")
+    memory.forget_every_session()
+    click.echo("Cleared remembered decisions for every agent session.")
 
 
 # ---------------------------------------------------------------------------

@@ -66,6 +66,16 @@ from sandbox.cli.ai_cmds import register as _register_ai
 
 _register_ai(cli)
 
+# Notification commands (notify on / off / silent / status / test).
+from sandbox.cli.notify_cmds import register as _register_notify
+
+_register_notify(cli)
+
+# Native prompt commands (native-prompt on / off / status).
+from sandbox.cli.native_cmds import register as _register_native
+
+_register_native(cli)
+
 
 @cli.command()
 @click.option("--host", default="127.0.0.1", help="Bind host (non-loopback needs both API tokens set)")

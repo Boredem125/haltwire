@@ -84,6 +84,9 @@ _EVENT_CONTROLS: dict[str, tuple[str, ...]] = {
     "policy_changed_unversioned": ("E004.1",),
     "oversight_fatigue": ("D003.5",),
     "retention_purged": ("E015.3",),
+    "native_prompt_shown": ("C009.1", "D003.4", "E015.2"),
+    "native_prompt_ran": ("C009.1", "D003.4", "E015.2"),
+    "native_prompt_not_run": ("C009.1", "E015.2"),
 }
 _EXAMPLES = 5
 

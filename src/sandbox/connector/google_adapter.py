@@ -86,7 +86,7 @@ _PATH_KEYS = ("TargetFile", "AbsolutePath", "Path", "FilePath", "File", "file_pa
 _CONTENT_KEYS = ("CodeContent", "Content", "Text", "content", "text")
 
 # The agent must never edit the files that switch its own hooks off.
-_GUARD_DIRS = {".agents", ".gemini"}
+_GUARD_DIRS = {".agents", ".gemini", ".codex"}
 GUARD_REASON = ("SANDBOX: agents may not edit their own guard config "
                 "(.agents/ or .gemini/). Ask the user to change it themselves.")
 

@@ -68,13 +68,13 @@ _KEY_SEQS: tuple[tuple[str, ...], ...] = (
 # Reads (cat, type) stay allowed.  The Write/Edit tools are already denied by
 # _PROTECT_WRITE_GLOBS above.
 _HOOK_CONFIG_SEQS: tuple[tuple[str, ...], ...] = (
-    (".claude",), (".agents",), (".gemini",), (".mcp.json",),
+    (".claude",), (".agents",), (".gemini",), (".codex",), (".mcp.json",),
 )
 _AGENT_CONFIG_GLOBS = (".mcp.json", ".claude/settings*.json")
 # Approver CLI subcommands: approvals come from a human's terminal only.
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
-     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai"}
+     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt"}
 )
 # `2>&1`, `>/dev/null`: redirects that do not write to a file.
 _BENIGN_REDIRECT_RE = re.compile(

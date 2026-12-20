@@ -111,12 +111,60 @@ Approved commands run outside the agent, and their output is handed back. Every 
 | Key | Action |
 |---|---|
 | `a` / `d` | approve / deny the selected request |
+| `s` | approve one exact command for one agent session (never scripts, builds, installs or anything else that project files can change) |
+| `m` | cycle pop-up notifications: on / silent / off |
 | `u` | unfreeze (asks for your reviewer id, signs the unfreeze) |
 | `k` | set the Gemini API key (tested before it is saved) |
 | `j` | turn the AI judge on or off |
 | `r` / `?` / `q` | refresh / help / quit |
 
 `haltwire watch --plain` gives a plain-text view for terminals without full-screen support. `NO_COLOR` is respected.
+
+## Pop-up notifications
+
+When an action waits for you, haltwire sends a desktop pop-up so you do not
+have to keep `watch` in the foreground. A burst of requests replaces the last
+pop-up and shows the count; the sound plays at most once every few seconds.
+
+```bash
+haltwire notify on       # pop-up with sound (default)
+haltwire notify silent   # pop-up without sound
+haltwire notify off      # no pop-up
+haltwire notify test     # send one test pop-up
+```
+
+The `m` key in `watch` cycles through the same modes. The `HALTWIRE_NOTIFY`
+environment variable overrides the saved setting for one process.
+
+No pop-up on Windows? `haltwire notify status` tells you if Windows has
+notifications turned off.
+
+## Approve in the Claude window
+
+In a new folder, an ordinary hold (a shell command, a web page, an MCP call)
+is answered in Claude Code itself: Claude shows its own Yes/No prompt with
+haltwire's reason, so you do not switch windows.
+
+These always wait in `haltwire watch`: look-alike packages, calls after decoy
+or injected content was read, AI judge flags, money movement, policy clauses,
+production, critical risk and anything that needs two reviewers. So does
+everything in `bypassPermissions`, `dontAsk` and `claude -p`, and in subagents.
+
+The trade-off: an answer in the Claude window is recorded in the audit log but
+not signed, and Claude runs the command, not haltwire's broker.
+
+```bash
+haltwire native-prompt status
+haltwire native-prompt off     # every hold goes to watch
+haltwire native-prompt on
+```
+
+Folders set up before 0.1.7 keep it off. Turning it on there loosens an
+approved policy, so a second reviewer must approve the change.
+
+Working alone on an older folder? Set it up again: `haltwire uninstall .`, then
+`haltwire init`. This deletes the folder's audit log and policy changes, so run
+`haltwire export-evidence . --out evidence.zip` first if you need them.
 
 ## AI judge (optional)
 
@@ -162,7 +210,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.6   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.7   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.

@@ -69,6 +69,13 @@ class EscalationQueue:
             f"ESCALATED  {request_id}  [{who}]  risk={risk}  "
             f"{record.get('command') or record.get('path') or record.get('url') or ''}"
         )
+        # Best-effort desktop notification after the pending file is in place.
+        try:
+            from sandbox.connector.notify import notify_wait
+
+            notify_wait(self._layout, record, where="watch")
+        except Exception:  # noqa: BLE001 -- notification must never block
+            pass
         return request_id
 
     def _activity(self, line: str) -> None:

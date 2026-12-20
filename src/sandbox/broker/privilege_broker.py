@@ -289,6 +289,8 @@ class PrivilegeBroker:
         "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
         "PROGRAMFILES", "PROGRAMFILES(X86)", "WINDIR", "SYSTEMDRIVE",
         "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+        # Without it PowerShell finds no program by its bare name (git, npm, docker).
+        "PATHEXT",
         # Needed for Python subprocess
         "VIRTUAL_ENV", "CONDA_PREFIX",
     })

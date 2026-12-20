@@ -216,7 +216,8 @@ _INTERSECT_FIELDS = (
     ("shell", "allow_patterns"), ("shell", "allow_runners"), ("read", "allow_prefixes"), ("write", "allow_prefixes"),
     ("network", "allow_hosts"), ("network", "allow_mcp_servers"),
 )
-_AND_FIELDS = (("auto_allow",), ("network", "allow_search"))           # True only if both say so
+_AND_FIELDS = (("auto_allow",), ("network", "allow_search"),            # True only if both say so
+               ("native_prompt",))
 _OR_FIELDS = (("semantic", "enabled"), ("semantic", "student"),        # True if either says so
               ("output", "scrub_secrets"), ("scan", "preserve_originals"),
               ("audit", "log_allowed"), ("alerts", "enabled"), ("limits", "enabled"),
@@ -379,9 +380,22 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
     approved_ids = {FOLDER: short(head[FOLDER]), GOVERNANCE: short(approved_gov_sha)}
 
     folder_drift = sha256_of(disk) != head[FOLDER]
+    # Upgrade without drift: when a new connector release adds non-removable
+    # protections (e.g. .codex/**) or new fields with safe defaults, the disk
+    # policy (which re-injects protections on load) differs from the stored
+    # approved hash.  Normalising the approved version applies the same
+    # re-injection, so if disk == normalize(approved) the difference is benign
+    # and the folder keeps its "approved" state.  A real hand edit (loosening
+    # or any other change) will still differ after normalisation.
+    if folder_drift:
+        approved_normalised = normalize_folder(approved)
+        if sha256_of(disk) == sha256_of(approved_normalised):
+            folder_drift = False
     gov_drift = sha256_of(disk_gov) != approved_gov_sha
     if not folder_drift and not gov_drift:
-        return disk, {**disk_ids, "state": "approved"}, None, False
+        # approved_ids, not disk_ids: after an upgrade the two hashes differ, and
+        # records must name the version a reviewer actually approved.
+        return disk, {**approved_ids, "state": "approved"}, None, False
 
     effective = meet(approved, disk) if folder_drift else disk
     eff_ref = effective.get("semantic", {}).get("governance_policy", "")

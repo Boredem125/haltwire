@@ -35,6 +35,7 @@ _REVIEWED_EVENTS = {
     "policy_version_accepted", "policy_change_proposed", "policy_change_approved",
     "policy_change_rejected", "oversight_fatigue", "taint_cleared",
     "semantic_trust_added", "semantic_trust_removed", "retention_purged",
+    "native_prompt_shown", "native_prompt_ran", "native_prompt_not_run",
 }
 _DAY = 86400.0
 
