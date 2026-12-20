@@ -91,7 +91,7 @@ reached zero.
 
 ## Known trust assumptions
 
-See the trusted computing base. In brief: the `.sandbox/` folder is trusted infrastructure,
+In brief: the `.sandbox/` folder is trusted infrastructure,
 and for this proof-of-work the approver's signing seed is stored there. Production custody
 moves keys to an HSM/smartcard and the control plane out of the workspace.
 
