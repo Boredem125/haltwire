@@ -71,6 +71,9 @@ _HOOK_CONFIG_SEQS: tuple[tuple[str, ...], ...] = (
     (".claude",), (".agents",), (".gemini",), (".codex",), (".mcp.json",),
 )
 _AGENT_CONFIG_GLOBS = (".mcp.json", ".claude/settings*.json")
+# Folders that hold another agent's hooks. Also in policy._PROTECT_WRITE_GLOBS, but a
+# glob compares plain text: on Windows `.agents./hooks.json` opens `.agents/hooks.json`.
+_AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 # Approver CLI subcommands: approvals come from a human's terminal only.
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
@@ -503,7 +506,6 @@ def _match_deny_glob(
     target: str, layout: FolderLayout, deny_globs: list[str], base: str
 ) -> str | None:
     """Return the first deny glob that matches *target* (relative to root)."""
-    from fnmatch import fnmatch
     from pathlib import Path
 
     # Compute a path relative to root for glob matching, if possible.
@@ -517,16 +519,42 @@ def _match_deny_glob(
     except (ValueError, OSError):
         rel_str = target.replace("\\", "/")
 
-    for glob in deny_globs:
+    plain = _plain_path(rel_str)
+    if plain != rel_str:
+        hit = _glob_hit(plain, [_plain_path(g) for g in deny_globs])
+        if hit is not None:
+            return deny_globs[hit]
+    hit = _glob_hit(rel_str, deny_globs)
+    return None if hit is None else deny_globs[hit]
+
+
+def _plain_path(path: str) -> str:
+    """*path* without what the file system ignores: `secrets./x` and `secrets/x` are one
+    file on Windows, `Secrets/x` and `secrets/x` on Windows and macOS."""
+    import sys
+
+    if sys.platform not in ("win32", "darwin"):
+        return path
+    parts = path.replace("\\", "/").split("/")
+    if sys.platform == "darwin":
+        return "/".join(parts).casefold()
+    return "/".join(p if set(p) <= {"*"} else _norm_component(p) for p in parts)
+
+
+def _glob_hit(rel_str: str, globs: list[str]) -> int | None:
+    """Index of the first glob that matches *rel_str*, or None."""
+    from fnmatch import fnmatch
+
+    for i, glob in enumerate(globs):
         g = glob.replace("\\", "/")
         # fnmatch doesn't treat ** specially; approximate by also trying a
         # prefix match for a trailing /** pattern.
         if fnmatch(rel_str, g):
-            return glob
+            return i
         if g.endswith("/**"):
             base_g = g[:-3]
             if rel_str == base_g or rel_str.startswith(base_g + "/"):
-                return glob
+                return i
     return None
 
 
@@ -1398,6 +1426,9 @@ def _protected_write(target: str, layout: FolderLayout, base: str) -> str:
                 fnmatchcase(comps[-1], "settings*.json") or
                 re.fullmatch(r"settin~[0-9]+\.jso", comps[-1])):
             return ".claude/settings*.json"
+        for name in _AGENT_HOOK_DIRS:
+            if any(c == name or _alias_of(c, name) for c in comps):
+                return name
     return ""
 
 

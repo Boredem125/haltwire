@@ -138,7 +138,10 @@ def _touches_guard(claude_payload: dict[str, Any]) -> bool:
     path = claude_payload["tool_input"].get("file_path")
     if not isinstance(path, str) or not path:
         return False
-    parts = {p.lower() for p in Path(path.replace("\\", "/")).parts}
+    from sandbox.connector.classify import _norm_component
+
+    # _norm_component: Windows opens `.agents./hooks.json` as `.agents/hooks.json`.
+    parts = {_norm_component(p) for p in Path(path.replace("\\", "/")).parts}
     return bool(parts & _GUARD_DIRS)
 
 
