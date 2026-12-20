@@ -329,11 +329,15 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
                    "Needs administrator rights; does not set up a folder.")
 @click.option("--agy", is_flag=True, help="Write .agents/hooks.json for Antigravity (agy).")
 @click.option("--gemini", is_flag=True, help="Write .gemini/settings/hooks.json for Gemini CLI (experimental).")
+@click.option("--preset", type=click.Choice(["solo", "team", "strict"]), default=None,
+              help="Policy template for this folder (default: solo). See `haltwire policy templates`.")
+@click.option("--replace-policy", is_flag=True,
+              help="Switch a folder that already has a policy to the template. Keeps the audit log.")
 @click.option("--auto-allow", is_flag=True, help="Let the connector emit allow decisions (bypasses Claude Code's own prompt).")
 @click.option("--versioning/--no-versioning", default=True,
               help="Record the policy as the first approved version (change control and drift detection).")
 @click.option("--no-canaries", is_flag=True, help="Skip planting canary tripwire files.")
-def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, auto_allow: bool, versioning: bool, no_canaries: bool) -> None:
+def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, preset: str | None, replace_policy: bool, auto_allow: bool, versioning: bool, no_canaries: bool) -> None:
     """Initialize the sandbox connector in a folder."""
     import shutil as _shutil
     from pathlib import Path as _Path
@@ -343,12 +347,20 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
         _codex_machine(install=True)
         return
 
-    from sandbox.connector.install import init_folder
+    from sandbox.connector import presets
+    from sandbox.connector.install import InstallLayoutError, init_folder
+    from sandbox.connector.layout import FolderLayout as _Layout
 
-    from sandbox.connector.install import InstallLayoutError
+    had_policy = _Layout(path).policy_file.exists()
+    if had_policy and preset and not replace_policy:
+        raise click.ClickException(
+            "this folder already has a policy, and init never changes one. To switch it to the "
+            f"{preset} template, add --replace-policy. Your audit log is kept; rules you added are not.")
+    chosen = preset or presets.DEFAULT
 
     try:
-        result = init_folder(path, claude=claude, mcp=mcp, codex=codex, codex_hooks=codex_hooks, agy=agy, gemini=gemini, auto_allow=auto_allow, no_canaries=no_canaries)
+        result = init_folder(path, claude=claude, mcp=mcp, codex=codex, codex_hooks=codex_hooks, agy=agy, gemini=gemini, auto_allow=auto_allow, preset=chosen,
+                             no_canaries=no_canaries)
     except InstallLayoutError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -371,6 +383,25 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             who = default_reviewer()
             entry = pv.baseline(layout, who, "initial policy written by sandbox init")[0]
             click.echo(f"  version:  {entry['version']} (baseline, recorded by {who})")
+    if had_policy and replace_policy:
+        from sandbox.connector import policy_versions as _pv
+        from sandbox.connector.approval import default_reviewer as _who_am_i
+
+        fresh = presets.build(chosen)
+        fresh.auto_allow = auto_allow
+        try:
+            entry = _pv.replace(_Layout(result["root"]), fresh, _who_am_i(), f"init --preset {chosen} --replace-policy")
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"  policy replaced: version {entry['version']}, the old one stays in the history")
+    if had_policy and not replace_policy:
+        from sandbox.connector.policy import load_policy as _load
+
+        if not _load(_Layout(result["root"]).policy_file).preset:
+            click.echo("  template: none. This folder keeps its older policy, which asks more often. Switch with "
+                       "`init --preset solo --replace-policy`.")
+    else:
+        click.echo(f"  template: {chosen} ({presets.SUMMARY[chosen]})")
     # Pin the person running init as the first reviewer, so pressing u in
     # `watch` and typing their name unfreezes without a separate
     # `keys pin` step.  Only when the workspace has no pins yet: an
@@ -420,9 +451,6 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
     if result["codex_snippet"]:
         click.echo("\nAdd this to ~/.codex/config.toml:\n")
         click.echo(result["codex_snippet"])
-    click.echo("\nNote: test and script runs (`python -m pytest`, `npm run`, `npm test`, ...) escalate by "
-               "default, because they run code the agent can write. A team can opt in with an approved "
-               "two-reviewer change to `shell.allow_runners` (ADR 0009).")
     _cli_name = _sys.argv[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].split(".")[0] if _sys.argv else "sandbox"
     if _cli_name not in ("sandbox", "haltwire"):
         _cli_name = "haltwire"
@@ -632,6 +660,7 @@ def status_cmd(path: str, as_json: bool) -> None:
     click.echo(f"Root:     {layout.root}")
     click.echo(f"Policy:   {_describe_version(version)}")
     click.echo(f"Triggers: {policy.triggers.model_dump()}")
+    click.echo(f"Template: {policy.preset or 'none'}")
     click.echo(f"Runners:  {_describe_runners(layout)}")
     click.echo(f"Managed:  {'yes' if managed else 'no'}")
     click.echo(f"Locked:   {'yes' if locked else 'no'}")
@@ -892,6 +921,10 @@ def _show_decisions_status(layout, pending: list) -> None:
 def _describe_runners(layout) -> str:
     runners = _enforced_runners(layout)
     if not runners:
+        from sandbox.connector.policy_versions import enforced_policy
+
+        if enforced_policy(layout)[0].shell.session_tools:
+            return "test and build tools ask once per agent session"
         return "none opted in (pytest, npm run/test and similar escalate)"
     return "opted in (approved): " + ", ".join(runners) + " run without a human"
 
@@ -1072,7 +1105,7 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
         click.echo(f"Approval 1 of 2 recorded for {request_id} by {reviewer} (dual control{why}). "
                    "Nothing has run; a different reviewer must approve it too.")
         return
-    if rec.get("reason_code") == "WORKSPACE_RUNNER" and remember != "once":
+    if rec.get("reason_code") == "WORKSPACE_RUNNER" and remember != "once" and not rec.get("session_keys"):
         click.echo("Note: --remember does not apply to workspace code runners (ADR 0009); "
                    "this approval covers this one call only.")
     elif status == "executed" and not rec.get("requires_dual") and not oversight:
@@ -1774,6 +1807,15 @@ def policy_show(path: str) -> None:
 
     _layout, policy = _load_layout_policy(path)
     click.echo(_json.dumps(policy.model_dump(), indent=2))
+
+
+@policy_group.command("templates")
+def policy_templates() -> None:
+    """List the templates for `haltwire init --preset`."""
+    from sandbox.connector import presets
+
+    for name, text in presets.SUMMARY.items():
+        click.echo(f"{name:<7} {text}{' (default)' if name == presets.DEFAULT else ''}")
 
 
 @policy_group.command("allow-shell")

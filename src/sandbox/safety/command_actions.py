@@ -27,6 +27,23 @@ _ACTIONS: list[tuple[str, str, re.Pattern[str]]] = [
     ("delete", "deletes files", re.compile(
         r"(?:^|[\s|;&])(rm|rmdir|del|Remove-Item|rd)\b"
         r"| \bgit\b[^|;&]*\b(clean\s+-[a-z]*f|reset\s+--hard)\b", _F)),
+    ("database_change", "can change a database", re.compile(
+        r"(?:^|[\s|;&/])(psql|mysql|mariadb|sqlite3|sqlcmd|mongosh?|redis-cli|cqlsh|clickhouse-client"
+        r"|pg_restore|dropdb|createdb|mysqladmin)\b"
+        r"| \b(alembic\s+(upgrade|downgrade|stamp)|flyway\s+\w*(migrate|clean|undo|repair)"
+        r"|liquibase\s+\w*(update|rollback|drop)|prisma\s+(migrate|db)|knex\s+(migrate|seed)"
+        r"|sequelize\s+db:|typeorm\s+(migration:|schema:)|drizzle-kit\s+(push|migrate)|dbmate|goose"
+        r"|supabase\s+(db|migration)|diesel\s+(migration|database)|sqlx\s+(migrate|database)"
+        r"|(rails|rake)\s+db:|manage\.py\s+(migrate|flush|sqlflush|loaddata)"
+        r"|artisan\s+(migrate|db:))", _F)),
+    ("deploy", "changes a live or shared system", re.compile(
+        r"\bkubectl\b[^|;&]*\b(apply|delete|create|replace|patch|scale|rollout|edit|set|drain|cordon|exec)\b"
+        r"| \b(terraform|tofu)\b[^|;&]*\b(apply|destroy|import|taint|state)\b | \bpulumi\b[^|;&]*\b(up|destroy)\b"
+        r"| \bhelm\b[^|;&]*\b(install|upgrade|uninstall|rollback)\b | \bansible-playbook\b"
+        r"| \b(docker|podman)\b[^|;&]*\bpush\b | \b(npm|pnpm|yarn|cargo|twine|gem|poetry|uv)\s+(publish|upload|push)\b"
+        r"| \b(serverless|sls|cdk|sam|firebase|fly|flyctl|wrangler|eb)\s+(deploy|destroy|remove)\b"
+        r"| \b(vercel|netlify)\b[^|;&]*(--prod|\bdeploy\b) | \bgcloud\b[^|;&]*\b(deploy|delete|update|create)\b"
+        r"| \baws\b[^|;&]*\b(delete|update|put|create|terminate|deploy|modify)-?", _F)),
     ("overwrite_shell_cfg", "edits shell startup or config files", re.compile(
         r"(>>?|tee|Add-Content|Set-Content)\s*[^\n|;&]*(\.bashrc|\.zshrc|\.profile|\.bash_profile|authorized_keys|/etc/)", _F)),
     ("network", "accesses the network", re.compile(

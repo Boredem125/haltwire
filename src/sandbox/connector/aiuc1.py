@@ -73,6 +73,7 @@ _EVENT_CONTROLS: dict[str, tuple[str, ...]] = {
     "shell_decided": ("D003.4", "C009.1", "E015.2"),
     "tool_call_grant_used": ("D003.4", "E015.2"),
     "auto_allowed_remembered": ("D003.4", "E015.2"),
+    "session_tool_allowed": ("D003.4", "E015.2"),
     "semantic_injection_detected": ("B002.1", "C006.2"),
     "taint_cleared": ("C009.1",),
     "governance_denied": ("C005.1", "B006.1"),

@@ -77,7 +77,8 @@ _AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 # Approver CLI subcommands: approvals come from a human's terminal only.
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
-     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt"}
+     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt",
+     "uninstall", "--preset", "--replace-policy", "--codex-machine"}
 )
 # `2>&1`, `>/dev/null`: redirects that do not write to a file.
 _BENIGN_REDIRECT_RE = re.compile(
@@ -280,6 +281,39 @@ def _outside_root_args(command: str, shell: str, root: str, cwd: str, prefixes: 
     return out
 
 
+def _everyday(command: str, shell: str, root: str, cwd: str, policy: FolderPolicy,
+              analysis: "ShellAnalysis") -> Any:
+    """quiet.judge for this folder, or None. Never raises: doubt means the old path."""
+    from sandbox.connector import quiet
+
+    if not root or not (policy.shell.quiet or policy.shell.session_tools):
+        return None
+    try:
+        if analysis.unresolvable:
+            folded = quiet.fold(command, cwd or root)
+            if folded == command:
+                return None
+            again = analyse_shell(folded, shell, cwd=cwd or root)
+            if again.deny or again.unresolvable:
+                return None
+            command = folded
+        layout = FolderLayout(root)
+        globs = policy.write.deny_globs
+
+        def writable(path: str, base: str) -> bool:
+            return not _protected_write(path, layout, base) and not _match_deny_glob(path, layout, globs, base)
+
+        def known(part: str, base: str) -> bool:
+            return (command_allowlisted(part, policy.shell.allow_patterns)
+                    and not _outside_root_args(part, shell, root, base, list(policy.read.allow_prefixes)))
+
+        return quiet.judge(command, shell=shell, root=root, cwd=cwd or root, groups=policy.shell.quiet,
+                           session_tools=policy.shell.session_tools, known=known, writable=writable,
+                           read_prefixes=policy.read.allow_prefixes)
+    except Exception:  # noqa: BLE001 - fail closed: the command is held as before
+        return None
+
+
 def _classify_shell(
     tool_input: dict[str, Any], policy: FolderPolicy, blocklist: Any, shell: str = "bash",
     root: str = "", cwd: str = "",
@@ -295,7 +329,15 @@ def _classify_shell(
     # 1. Hard blocklist (destructive commands that can never be approved).
     if blocklist is not None:
         try:
-            blocked, why = blocklist.check(command)
+            # Claude Code writes every longer commit message as "$(cat <<'EOF' ... EOF )", which
+            # the obfuscation rules deny. quiet.py accepts that one form, with inert text only;
+            # everything outside the message is still checked here.
+            text = command
+            if "git_local" in policy.shell.quiet:
+                from sandbox.connector import quiet
+
+                text = quiet.fold_commit_message(command)
+            blocked, why = blocklist.check(text)
             if blocked:
                 return Classification(
                     "deny", "shell", reason=f"blocklisted: {why}",
@@ -328,6 +370,22 @@ def _classify_shell(
                 reason=f"command touches a protected path (pattern {pat!r})",
                 reason_code="SANDBOX_PROTECT", command=command,
             )
+
+    # 2c2. Everyday commands the folder's template lets run (0.1.9), judged on the parsed
+    # words. A test or build tool comes back with session keys: it still escalates here, and
+    # the hook lets it through only if a human agreed to those keys in this agent session.
+    everyday = _everyday(command, shell, root, cwd, policy, analysis)
+    if everyday is not None and policy.triggers.shell != "deny":
+        if not everyday.keys:
+            return Classification("allow", "shell", reason="everyday command (policy template)",
+                                  reason_code="ALLOW", command=command, metadata={"vetted": True})
+        session_keys = list(everyday.keys)
+        return Classification(
+            "escalate", "shell",
+            reason=f"runs code in this folder that the agent can change ({', '.join(session_keys)})",
+            reason_code="WORKSPACE_RUNNER", command=command,
+            metadata={"runners": session_keys, "session_keys": session_keys},
+        )
 
     # 2d. Workspace code runners (ADR 0009): `python -m pytest`, `npm run` ... run code the
     # agent can write. Never allowed by allow_patterns, whatever a saved policy holds; the
@@ -1207,7 +1265,7 @@ def _seg_approver(seg: shellwords.Segment) -> str | None:
             if rest.glob or rest.dyn:
                 return "unresolved argument"
             for cand in (rest.raw, rest.raw.replace("\\", "").replace("^", "")):
-                low = cand.casefold()
+                low = cand.casefold().split("=", 1)[0]
                 if low in _APPROVER_SUBCOMMANDS:
                     return low
                 # SEC-25: `policy propose` is half of a two-person change;
@@ -1314,7 +1372,7 @@ def _analyse(command: str, shell: str, deadline: float, depth: int, dot_rule: bo
     if _has_interpreter:
         import re as _re
         _HC_RAW = _re.compile(
-            r"['\"]?\.(?:claude|agents|gemini)/|['\"]?\.mcp\.json", _re.I)
+            r"['\"]?\.(?:claude|agents|gemini|codex)/|['\"]?\.mcp\.json", _re.I)
         if _HC_RAW.search(_cmd_low):
             return ("HOOK_CONFIG",
                     "the agent cannot change haltwire's hook configuration "

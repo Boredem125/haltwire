@@ -111,7 +111,7 @@ Approved commands run outside the agent, and their output is handed back. Every 
 | Key | Action |
 |---|---|
 | `a` / `d` | approve / deny the selected request |
-| `s` | approve one exact command for one agent session (never scripts, builds, installs or anything else that project files can change) |
+| `s` | approve one exact command for one agent session (never scripts, installs or anything else that project files can change; a test or build tool is approved by name) |
 | `m` | cycle pop-up notifications: on / silent / off |
 | `u` | unfreeze (asks for your reviewer id, signs the unfreeze) |
 | `k` | set the Gemini API key (tested before it is saved) |
@@ -119,6 +119,37 @@ Approved commands run outside the agent, and their output is handed back. Every 
 | `r` / `?` / `q` | refresh / help / quit |
 
 `haltwire watch --plain` gives a plain-text view for terminals without full-screen support. `NO_COLOR` is respected.
+
+## Policy templates
+
+A template decides what asks you. `haltwire init` uses `solo`.
+
+| Template | Runs quietly | Asks |
+|---|---|---|
+| `solo` | reading, local git (`add`, `commit`, new branch, `fetch`), new files and folders | tests, builds and linters: once per session and tool. Installs, network, deletes, databases, `git push`: every time |
+| `team` | like `solo` | like `solo`, but every answer is given and signed in `haltwire watch`, and database changes and deployments need two different reviewers |
+| `strict` | reading only | every other command, web page and MCP call |
+
+```bash
+haltwire init --preset team                     # a new folder
+haltwire init --preset solo --replace-policy    # switch an existing folder
+haltwire policy templates
+```
+
+- **Once per session:** tests run code the agent wrote, so haltwire asks the first
+  time. Your yes covers that exact tool (`npm test`, not `npm run deploy`) in that
+  agent session. It stops counting when the session has seen a decoy or
+  suspicious content.
+- **Never quiet:** anything haltwire does not fully understand, anything that
+  replaces or deletes a file, and paths outside the folder.
+- File edits by the agent inside the folder run in every template. They are
+  recorded, and `haltwire restore` brings a file back.
+- No template can switch off decoys, secret-leak checks, look-alike package
+  checks, hook protection or the audit log.
+- `--replace-policy` keeps the audit log. Rules you added yourself are not carried
+  over. It is refused when the folder has a second reviewer.
+
+Folders set up before 0.1.9 keep their policy and ask more often until you switch.
 
 ## Pop-up notifications
 
@@ -159,12 +190,9 @@ haltwire native-prompt off     # every hold goes to watch
 haltwire native-prompt on
 ```
 
-Folders set up before 0.1.7 keep it off. Turning it on there loosens an
-approved policy, so a second reviewer must approve the change.
-
-Working alone on an older folder? Set it up again: `haltwire uninstall .`, then
-`haltwire init`. This deletes the folder's audit log and policy changes, so run
-`haltwire export-evidence . --out evidence.zip` first if you need them.
+The `team` and `strict` templates and folders set up before 0.1.7 keep it off.
+Working alone on an older folder? Switch it to the `solo` template:
+`haltwire init --preset solo --replace-policy`.
 
 ## AI judge (optional)
 
@@ -227,7 +255,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.8   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.9   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.

@@ -31,7 +31,7 @@ _INCIDENT_EVENTS = {
 }
 _REVIEWED_EVENTS = {
     "shell_escalated", "shell_decided", "tool_call_escalated", "tool_call_grant_used",
-    "escalate_redirect", "auto_allowed_remembered", "hitl_decided", "broker_decision",
+    "escalate_redirect", "auto_allowed_remembered", "session_tool_allowed", "hitl_decided", "broker_decision",
     "policy_version_accepted", "policy_change_proposed", "policy_change_approved",
     "policy_change_rejected", "oversight_fatigue", "taint_cleared",
     "semantic_trust_added", "semantic_trust_removed", "retention_purged",

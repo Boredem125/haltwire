@@ -973,6 +973,30 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # Environment (policy.environment): staging/prod audit some allowlisted calls.
     _ctx.apply_environment(result, assessment, policy, tool_name)
 
+    # Two reviewers for the action kinds this folder's policy names (team template). The
+    # tags come from the command text, so a hidden form still meets the normal hold.
+    if policy.dual_control and result.verdict == "escalate" and result.command:
+        from sandbox.safety.command_actions import describe as _describe
+
+        two = [label for tag, label in _describe(result.command) if tag in policy.dual_control]
+        if two:
+            result.requires_dual = True
+            result.reason = f"{'; '.join(two)}: this folder's policy asks for two reviewers"
+
+    # A test or build tool a human already agreed to in this agent session (0.1.9).
+    session_keys = _session_keys(layout, policy, result, money_floor_hit, _canary_tainted)
+    if session_keys:
+        memory = DecisionMemory(layout.remembered, identity.session_id)
+        agreed = {e["value"] for e in memory.entries() if e.get("scope") == "tool"}
+        if agreed.issuperset(session_keys):
+            # Agent-written code runs, so the record comes first and a failed write holds.
+            if _audit_strict(layout, session_id, {
+                "event": "session_tool_allowed", "tool": tool_name, "trigger": result.trigger,
+                "reason_code": result.reason_code, "runner": ", ".join(session_keys),
+                "command": result.command, "identity": identity.to_dict(), "risk": result.risk,
+            }):
+                return _pre_output("allow", f"haltwire: agreed for this session ({', '.join(session_keys)})")
+
     # A remembered decision can upgrade escalate → allow (never the reverse), but
     # never for a critical/dual-control action — those always face a human.
     # Nor for a money-moving call under the floor (ADR 0008).
@@ -1020,6 +1044,9 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
                 "command": result.command, "target": result.target_path, "host": result.host,
                 "identity": identity.to_dict(), "risk": result.risk,
             })
+        if result.metadata.get("vetted"):
+            # Without an answer Claude Code would ask its own question for many of these.
+            return _pre_output("allow", "haltwire: everyday command")
         return _allow_or_additive(policy, result.reason)
 
     if result.verdict == "observe":
@@ -1044,7 +1071,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         return await _escalate_shell(
             result, tool_name, payload, layout, policy, session_id, identity,
             money_floor_hit=money_floor_hit, canary_tainted=_canary_tainted,
-            policy_info=policy_info,
+            policy_info=policy_info, session_keys=session_keys,
         )
 
     if _is_governed_tool(tool_name):
@@ -1076,6 +1103,36 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         "target": result.target_path, "risk": result.risk, "requires_dual": result.requires_dual,
     })
     return _pre_output("deny", _format_escalate_redirect(result))
+
+
+def _session_keys(
+    layout: FolderLayout, policy: FolderPolicy, result: Any, money_floor_hit: bool, canary_tainted: bool,
+) -> list[str]:
+    """The tools a yes may cover for the whole agent session, or [] if this call is one
+    that must be asked about every time."""
+    from sandbox.connector.risk import canonical_environment
+
+    keys = list(result.metadata.get("session_keys") or [])
+    if (not keys or not policy.shell.session_tools or result.verdict != "escalate"
+            or result.reason_code != "WORKSPACE_RUNNER" or result.requires_dual
+            or (result.risk or {}).get("band") == "critical" or money_floor_hit or canary_tainted
+            # A decoy or injected text was seen: the agent may be following someone else.
+            or (layout.state_dir / "canary_taint.json").exists()
+            or _active_taint(layout)
+            or canonical_environment(policy.environment) == "prod"):
+        return []
+    return keys
+
+
+def _agree_for_session(layout: FolderLayout, agent_session: str, keys: list[str]) -> None:
+    """Remember a human's yes to these tools for one agent session."""
+    from sandbox.connector.memory import DecisionMemory
+
+    if not agent_session:
+        return
+    memory = DecisionMemory(layout.remembered, agent_session)
+    for key in keys:
+        memory.remember("tool", key, trigger="shell")
 
 
 def _is_governed_tool(tool_name: str) -> bool:
@@ -1414,6 +1471,7 @@ async def _escalate_shell(
     money_floor_hit: bool = False,
     canary_tainted: bool = False,
     policy_info: dict[str, Any] | None = None,
+    session_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """The shell loop: submit, wait, return the captured output in a deny."""
     queue = EscalationQueue(layout)
@@ -1527,6 +1585,7 @@ async def _escalate_shell(
             "agent_session_id": payload.get("session_id", ""),
         },
         "execute_on_approve": True,
+        **({"session_keys": session_keys} if session_keys else {}),
         "request_id": _hook_request_id,
         "bundle_sequence": _hook_bundle_seq,
         # B: AI intent fields for the pending record (visible to watch)
@@ -1560,7 +1619,7 @@ async def _escalate_shell(
         policy=policy, policy_info=policy_info or {}, layout=layout, session_id=session_id,
         payload=payload, result=result, identity=identity, money_floor_hit=money_floor_hit,
         canary_tainted=canary_tainted, governance_violations=bool(gov_violations),
-        actual_actions=actual_actions,
+        actual_actions=actual_actions, session_keys=session_keys,
     )
     if native is not None:
         return native
@@ -1667,7 +1726,7 @@ def _marker_dir(layout: FolderLayout) -> Path:
 
 def _write_marker(
     layout: FolderLayout, tool_use_id: str, prompt_id: str, session_id: str,
-    agent_session: str = "",
+    agent_session: str = "", session_keys: list[str] | None = None,
 ) -> bool:
     """Note that this call was sent as "ask". *session_id* is the folder's audit
     session; *agent_session* is the agent that was asked. True if written."""
@@ -1682,6 +1741,7 @@ def _write_marker(
             "prompt_id": prompt_id,
             "session_id": session_id,
             "agent_session": agent_session,
+            "session_keys": session_keys or [],
             "ts": time.time(),
         }), encoding="utf-8")
         return True
@@ -1723,6 +1783,7 @@ def _try_native_prompt(
     canary_tainted: bool,
     governance_violations: bool,
     actual_actions: list[dict[str, Any]] | None = None,
+    session_keys: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """The "ask" output if this hold may be answered in the Claude window, else None
     (the caller then keeps the normal hold)."""
@@ -1761,7 +1822,9 @@ def _try_native_prompt(
     score = (result.risk or {}).get("score")
     if score is not None:
         reason += f" Risk {score}/100."
-    reason += " If you say yes, Claude runs it itself."
+    reason += " If you say yes, Claude runs it itself"
+    reason += (f", and you are not asked again about {', '.join(f'`{k}`' for k in session_keys)} in this "
+               "session." if session_keys else ".")
 
     tool_name = payload.get("tool_name", "")
     tool_use_id = str(payload.get("tool_use_id") or "")
@@ -1774,7 +1837,7 @@ def _try_native_prompt(
     }):
         return None
     _write_marker(layout, tool_use_id, str(payload.get("prompt_id") or ""), session_id,
-                  str(payload.get("session_id") or ""))
+                  str(payload.get("session_id") or ""), session_keys)
     try:
         from sandbox.connector.notify import notify_wait
 
@@ -1834,6 +1897,20 @@ def _read_session(layout: FolderLayout) -> dict[str, Any]:
 # SessionStart (M4) — inject sandbox awareness
 # ---------------------------------------------------------------------------
 
+def _quiet_note(policy: FolderPolicy) -> str:
+    """What the agent should expect, so it picks plain commands over clever ones."""
+    runs = ["reading"]
+    if "git_local" in policy.shell.quiet:
+        runs.append("git add, commit, fetch and a new branch")
+    if "files" in policy.shell.quiet:
+        runs.append("new files and folders")
+    note = f"plain {', '.join(runs)} run silently"
+    if policy.shell.session_tools:
+        note += "; tests, builds and linters are agreed once per session"
+    return note + ("; anything else is escalated. One simple command at a time, without redirects or "
+                   "$( ), avoids needless questions")
+
+
 def session_start_context(layout: FolderLayout) -> str:
     """The paragraph injected at session start telling the agent about the sandbox."""
     policy = load_policy(layout.policy_file)
@@ -1847,8 +1924,7 @@ def session_start_context(layout: FolderLayout) -> str:
         "privilege yourself, and retrying a denied action will not help.\n\n"
         f"Current policy:\n"
         f"- Shell commands (Bash/PowerShell): {t.shell} "
-        "(safe read-only commands like `ls`, `git status`, `npm test` run "
-        "silently; anything else is escalated)\n"
+        f"({_quiet_note(policy)})\n"
         f"- Writes outside this folder: {t.write_outside}\n"
         f"- Network (WebFetch/WebSearch): {t.network}\n"
         f"- Reads outside this folder: {t.read_outside}\n\n"
@@ -1896,6 +1972,10 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
             "target": str(tool_input.get("file_path") or tool_input.get("url") or ""),
         })
         _remove_marker(layout, _np_id)
+        # The question said so: this yes covers the same tool for the session. The keys
+        # were fixed when it was asked; nothing from this payload is used.
+        _agree_for_session(layout, str(_np_marker.get("agent_session") or ""),
+                           [str(k) for k in _np_marker.get("session_keys") or []])
 
     # Canary-in-output detection.  Scan stdout, stderr, and file content.
     # If the tool call itself targeted a planted decoy, FREEZE.

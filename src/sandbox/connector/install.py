@@ -439,8 +439,13 @@ def init(
     auto_allow: bool = False,
     agy: bool = False,
     gemini: bool = False,
+    preset: str | None = None,
 ) -> dict[str, Any]:
-    """Initialize `.sandbox/` in *root*. Returns a summary dict."""
+    """Initialize `.sandbox/` in *root*. Returns a summary dict.
+
+    *preset* names the policy template for a new policy.json (connector/presets.py). The
+    CLI always passes one; without it the plain defaults are written.
+    """
     layout = FolderLayout(root)
     _refuse_in_root(layout.root)
     layout.ensure_dirs()
@@ -453,9 +458,14 @@ def init(
 
     # policy.json (only write if absent, so re-init preserves tuning)
     if not layout.policy_file.exists():
-        policy = default_policy()
+        if preset is None:
+            policy = default_policy()
+            policy.native_prompt = True
+        else:
+            from sandbox.connector import presets
+
+            policy = presets.build(preset)
         policy.auto_allow = auto_allow
-        policy.native_prompt = True
         save_policy(policy, layout.policy_file)
 
     # session.json — capture the absolute interpreter + package src.

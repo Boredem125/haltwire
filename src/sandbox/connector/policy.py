@@ -52,8 +52,22 @@ class ShellPolicy(BaseModel):
     # named here. Honoured only in the approved version of a versioned folder (hook_eval),
     # kept to the common entries on drift (policy_versions.meet) and refused by `baseline`.
     allow_runners: list[str] = Field(default_factory=list)
+    # 0.1.9: groups of everyday commands that run without a question (connector/quiet.py):
+    # inspect, git_local, files. Decided in code on the parsed words, not by a pattern.
+    quiet: list[str] = Field(default_factory=list)
+    # 0.1.9: one yes covers the same test, build or lint tool for the rest of the agent
+    # session. Never on its own: a human agrees once in every session.
+    session_tools: bool = False
     blocklist_action: str = "deny"
     exec_timeout_seconds: int = 120
+
+    @field_validator("quiet", mode="before")
+    @classmethod
+    def _quiet(cls, v: object) -> list[str]:
+        from sandbox.connector.quiet import GROUPS
+
+        wanted = {str(x).strip().lower() for x in v} if isinstance(v, (list, tuple)) else set()
+        return [g for g in GROUPS if g in wanted]
 
     @field_validator("allow_runners", mode="before")
     @classmethod
@@ -325,6 +339,11 @@ class FolderPolicy(BaseModel):
     version: int = 1
     mode: str = "enforce"
     auto_allow: bool = False
+    # The template this policy started from (connector/presets.py). A label: nothing reads
+    # it to decide a call.
+    preset: str = ""
+    # Action tags (safety/command_actions.py) that need two different reviewers.
+    dual_control: list[str] = Field(default_factory=list)
     # Only "closed" is accepted (ADR 0008); any other value reads as closed.
     # It is what hook_eval applies when governance clauses can't be evaluated:
     # escalate, or deny if a gated clause says deny, and audit it.

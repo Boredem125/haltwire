@@ -20,6 +20,8 @@ Scopes:
                 is not covered by ``npm run``
 * ``dir``     — a directory subtree (for read/write-outside)
 * ``host``    — a network host
+* ``tool``    — a test, build or lint tool (``npm test``; keys from connector/quiet.py).
+                The hook matches it itself; ``recall`` never returns it
 
 A remembered entry only ever upgrades a verdict toward ``allow``; it can never
 turn an ``allow`` into a ``deny``. Blocklist and self-protection denials are
@@ -36,7 +38,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-_VALID_SCOPES = {"once", "command", "prefix", "dir", "host"}
+_VALID_SCOPES = {"once", "command", "prefix", "dir", "host", "tool"}
 
 # Calls that always face a human, whatever was approved before. hook_eval checks
 # this when a call arrives; session_refusal checks it when a human approves.
@@ -121,6 +123,8 @@ def session_refusal(rec: dict[str, Any]) -> str | None:
     if rec.get("requires_dual"):
         return "it needs two reviewers"
     code = str(rec.get("reason_code") or "")
+    if code == "WORKSPACE_RUNNER" and rec.get("session_keys") and agent_session_of(rec):
+        return None  # the hook adds session_keys only when the policy allows it
     if code in NEVER_REMEMBER:
         return f"{code} requests are approved one at a time"
     if rec.get("script") or rec.get("script_unbound"):
@@ -267,6 +271,15 @@ def remember_approved(layout: Any, rec: dict[str, Any], scope: str = "command") 
     if why is not None:
         return False, f"approved once only: {why}"
     command = str(rec.get("command") or "")
+    keys = [str(k) for k in rec.get("session_keys") or []]
+    if keys:
+        memory = DecisionMemory(layout.remembered, agent_session_of(rec))
+        try:
+            for key in keys:
+                memory.remember("tool", key, trigger="shell")
+        except OSError as exc:
+            return False, f"approved once only: {exc}"
+        return True, f"approved for this agent session: {', '.join(keys)}"
     if scope == "prefix":
         value = " ".join(command.split()[:2])
     elif scope == "dir":

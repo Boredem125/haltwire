@@ -133,6 +133,8 @@ Shell commands are now lexed against a static subset; anything outside it (expan
 
 `python -m pytest`, `pytest`, `npm|pnpm|yarn|bun run|test|ci|install|exec` and similar now escalate in every folder, new or existing, including folders whose `policy.json` still lists the old allow patterns. They run code the agent can write, so a silent allow let it run anything (keys, the approver CLI, deploys) in two calls. Every test run now needs a human until a team opts in with an approved, two-reviewer change to `shell.allow_runners`. `--remember` does not cover runners. `sandbox doctor` lists the now-inert patterns and does not change `policy.json`. See `docs/CONNECTOR.md`.
 
+Since 0.1.9 the `solo` and `team` templates change this for test, build and lint tools: a human agrees to one exact tool once per agent session. The risk is the one described above, for the rest of that session: the agent can change what the tool runs. The agreement is not used after a decoy or injected content was seen, nor in a folder with `environment: prod`. The `strict` template, folders without a template and commands such as `python app.py`, `npx <package>` and `npm install` are unchanged.
+
 ## Known limit: retired pre-M1 signing seeds (M1 T2)
 
 From M1 T2 new signing keys live outside the workspace. A seed from an older version stays in `.sandbox/state/keys/` until you run `sandbox keys purge-legacy`; it is no longer used to sign, but it is still readable to anything that can search the folder, and until pinned keys and the legacy-record rule (M1 T3/T4) land, records signed with it are not yet refused. Run `purge-legacy` after upgrading.

@@ -209,15 +209,15 @@ _VERDICT_FIELDS = (
 # More entries = more scrutiny: keep everything from both.
 _UNION_FIELDS = (
     ("deny_tools",), ("shell", "deny_patterns"), ("read", "deny_globs"), ("write", "deny_globs"),
-    ("semantic", "taint_escalates"), ("semantic", "scan_tools"),
+    ("semantic", "taint_escalates"), ("semantic", "scan_tools"), ("dual_control",),
 )
 # More entries = less scrutiny: keep only what both contain.
 _INTERSECT_FIELDS = (
     ("shell", "allow_patterns"), ("shell", "allow_runners"), ("read", "allow_prefixes"), ("write", "allow_prefixes"),
-    ("network", "allow_hosts"), ("network", "allow_mcp_servers"),
+    ("network", "allow_hosts"), ("network", "allow_mcp_servers"), ("shell", "quiet"),
 )
 _AND_FIELDS = (("auto_allow",), ("network", "allow_search"),            # True only if both say so
-               ("native_prompt",))
+               ("native_prompt",), ("shell", "session_tools"))
 _OR_FIELDS = (("semantic", "enabled"), ("semantic", "student"),        # True if either says so
               ("output", "scrub_secrets"), ("scan", "preserve_originals"),
               ("audit", "log_allowed"), ("alerts", "enabled"), ("limits", "enabled"),
@@ -943,6 +943,36 @@ def baseline(layout: FolderLayout, reviewer: str, reason: str) -> list[dict[str,
     if gov is not None:
         entries.append(_accept(layout, GOVERNANCE, gov, by=reviewer, reason=reason, how="baseline"))
     return entries
+
+
+def replace(layout: FolderLayout, new_policy: FolderPolicy, reviewer: str, reason: str) -> dict[str, Any]:
+    """Start again from a new policy, as one person (`haltwire init --replace-policy`).
+
+    The same person could already do this with uninstall and init, which deletes the audit
+    log and the history. This keeps both and records a signed entry. Refused where a second
+    person has a say: a managed folder, or one with more than one pinned reviewer.
+    """
+    from sandbox.connector import keyhome
+    from sandbox.connector.memory import DecisionMemory
+
+    try:
+        from sandbox.connector.sync.state import is_managed
+
+        managed = is_managed(layout)
+    except ImportError:
+        managed = False
+    if managed:
+        raise ValueError("this folder is managed; its policy comes from the control plane")
+    pins = keyhome.read_pins(layout)
+    if len(pins) > 1 or (pins and reviewer not in pins):
+        raise ValueError("this folder has another reviewer; use `haltwire policy propose`, so that they agree too")
+    new_policy._inject_protections()
+    history_dir(layout).mkdir(parents=True, exist_ok=True)
+    # Signed and logged first: if that fails, the old policy stays in force.
+    entry = _accept(layout, FOLDER, new_policy.model_dump(), by=reviewer, reason=reason, how="replaced")
+    save_policy(new_policy, layout.policy_file)
+    DecisionMemory(layout.remembered, "").forget_every_session()
+    return entry
 
 
 def apply_edit(layout: FolderLayout, new_policy: FolderPolicy, actor: str, reason: str) -> dict[str, Any]:
