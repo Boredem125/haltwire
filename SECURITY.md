@@ -20,7 +20,7 @@ documents the project's own attack surface, not just the security it provides.
 
 ## Fixed: unauthenticated HTTP API (1 Oct 2026)
 
-> History. The legacy routes named in this section and the next (broker, `hook`, `runtime`, `e2b`, `hitl`, `security`, the launcher and its jail) were removed in M0 (Oct 2026). The API now serves only `/health`, `/ready` and `/api/v1/connector/*`; see [docs/CONNECTOR.md](docs/CONNECTOR.md).
+> History. The legacy routes named in this section and the next (broker, `hook`, `runtime`, `e2b`, `hitl`, `security`, the launcher and its jail) were removed in M0 (Oct 2026). The API now serves only `/health`, `/ready` and `/api/v1/connector/*`.
 
 The optional HTTP API (`sandbox serve`) had no authentication and bound
 `0.0.0.0` by default. Anyone who could reach it, including a jailed agent,
@@ -30,7 +30,7 @@ triaging a Semgrep `subprocess-shell-true` note on the broker.
 
 Fix: loopback bind by default; bearer tokens on every route except health
 and docs; separate agent and approver tokens, where the agent token can only
-reach submit/evaluate routes (see [docs/CONNECTOR.md](docs/CONNECTOR.md)).
+reach submit/evaluate routes.
 Regression tests: `tests/security/test_api_auth.py`. The folder connector
 (hooks + MCP over stdio) opens no port and was not affected.
 
@@ -91,7 +91,7 @@ reached zero.
 
 ## Known trust assumptions
 
-See [docs/TCB.md](docs/TCB.md). In brief: the `.sandbox/` folder is trusted infrastructure,
+See the trusted computing base. In brief: the `.sandbox/` folder is trusted infrastructure,
 and for this proof-of-work the approver's signing seed is stored there. Production custody
 moves keys to an HSM/smartcard and the control plane out of the workspace.
 
@@ -131,7 +131,7 @@ Shell commands are now lexed against a static subset; anything outside it (expan
 
 ## Release note: test and script runs escalate (T0g, ADR 0009, existing users)
 
-`python -m pytest`, `pytest`, `npm|pnpm|yarn|bun run|test|ci|install|exec` and similar now escalate in every folder, new or existing, including folders whose `policy.json` still lists the old allow patterns. They run code the agent can write, so a silent allow let it run anything (keys, the approver CLI, deploys) in two calls. Every test run now needs a human until a team opts in with an approved, two-reviewer change to `shell.allow_runners`. `--remember` does not cover runners. `sandbox doctor` lists the now-inert patterns and does not change `policy.json`. See `docs/CONNECTOR.md`.
+`python -m pytest`, `pytest`, `npm|pnpm|yarn|bun run|test|ci|install|exec` and similar now escalate in every folder, new or existing, including folders whose `policy.json` still lists the old allow patterns. They run code the agent can write, so a silent allow let it run anything (keys, the approver CLI, deploys) in two calls. Every test run now needs a human until a team opts in with an approved, two-reviewer change to `shell.allow_runners`. `--remember` does not cover runners. `sandbox doctor` lists the now-inert patterns and does not change `policy.json`.
 
 Since 0.1.9 the `solo` and `team` templates change this for test, build and lint tools: a human agrees to one exact tool once per agent session. The risk is the one described above, for the rest of that session: the agent can change what the tool runs. The agreement is not used after a decoy or injected content was seen, nor in a folder with `environment: prod`. The `strict` template, folders without a template and commands such as `python app.py`, `npx <package>` and `npm install` are unchanged.
 

@@ -4,7 +4,18 @@
 
 > An AI agent having a *capability* is not the same as it having *authority*.
 
-Works with **Claude Code** (full hooks) and **Antigravity / agy** (`--agy`). **Codex CLI** is covered too, with one extra step ([Codex](#codex)). Gemini CLI hooks are experimental (`--gemini`). Cursor and Windsurf are covered only through haltwire's MCP tools; their built-in shell and file tools are not intercepted. Tools that run their own tools, such as OpenCode, are not covered yet.
+| Agent | Covered |
+|---|---|
+| **Claude Code** | yes |
+| **Codex CLI** | yes, with one extra step: [Codex](#codex) |
+| **Antigravity / agy** | yes, with `--agy` |
+| Gemini CLI | experimental, with `--gemini` |
+| Cursor, Windsurf | only what they send through haltwire's MCP tools; their own shell and file tools are not checked |
+| OpenCode, Codex cloud | not yet |
+
+Several agents can work in one folder at the same time, with one policy and one audit log. Tested on Windows and Linux. macOS should work but has not been tested yet.
+
+**New in 0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
 
 ## Install
 
@@ -29,6 +40,8 @@ cd your-project
 npx haltwire init            # add --agy for Antigravity
 ```
 
+This uses the `solo` template: reading, local git and new files do not ask, tests ask once per session, and risky steps always ask. Other choices: [Policy templates](#policy-templates).
+
 The first run installs the `haltwire` command on your machine (about a minute). Then it sets up the folder:
 
 - `.sandbox/` with the policy, the audit log and the approval queue
@@ -47,12 +60,30 @@ haltwire watch
 **3. Start your agent** in a second terminal, in the same folder:
 
 ```bash
-claude        # or: agy
+claude        # or: codex, agy
 ```
 
-Start the agent *after* `init`, so it loads the hooks. That's all: use the agent as usual and decide in `watch` when something is held.
+Start the agent *after* `init`, so it loads the hooks. Then use it as usual. In Claude Code, ordinary questions appear in Claude's own window. Riskier ones, and all questions from other agents, wait in `watch`, and a pop-up tells you.
+
+`init` is once per folder. New agent sessions in that folder are covered without running it again, and the checks keep working when `watch` is closed.
 
 If `haltwire` is not found, open a new terminal (or run `uv tool update-shell` once). `npx haltwire watch` works too.
+
+## Update
+
+Close your agents and `watch`, then run this in each project folder:
+
+```bash
+npx haltwire@latest init
+```
+
+This installs the new version and refreshes the hooks. Your policy and audit log stay as they are. A folder set up before 0.1.9 asks more often until you switch it to a template:
+
+```bash
+npx haltwire@latest init --preset solo --replace-policy
+```
+
+**On 0.1.6 or older with Antigravity or Gemini CLI on Windows? Please update.** An agent could change its own hook file by spelling the path differently. Fixed in 0.1.7.
 
 ## Next steps
 
@@ -93,6 +124,9 @@ Then run `haltwire verify .` to check the signed audit chain of everything you j
 | The agent tries to... | haltwire does | You see in `watch` |
 |---|---|---|
 | read, list or edit inside the project | allows it | grey `ALLOW` line |
+| run an everyday command (`grep`, `git add`, `git commit`, `mkdir`) | allows it (`solo` and `team`) | grey `ALLOW` line |
+| run tests or a build | asks once per session (`solo` and `team`) | `ASK` or `WAIT` |
+| install, delete, push, use the network or a database | asks every time | `ASK` or `WAIT` |
 | install a look-alike package (`pandaz-csv` for `pandas`) | holds it for you | yellow `WAIT` + `TYPOSQUAT` |
 | read a decoy credential file | **freezes the folder**: every tool except reads is denied | red `FROZEN` banner |
 | send a decoy secret out, in any encoding | freezes the folder | red `FROZEN` banner |
@@ -100,9 +134,16 @@ Then run `haltwire verify .` to check the signed audit chain of everything you j
 | edit or delete its own hook config | denies it | red `DENY` |
 | something the AI judge finds off-task (optional) | holds it for you | `AI!` + Gemini's reasoning |
 
-Approved commands run outside the agent, and their output is handed back. Every decision goes into a signed, hash-chained audit log (`haltwire verify` checks it).
+`ASK` means the question is in the Claude window, `WAIT` that it is in `watch`. A command approved in `watch` runs outside the agent, and its output is handed back. Every decision goes into a signed, hash-chained audit log (`haltwire verify` checks it).
 
 **Design rule:** the AI judge can only *raise* scrutiny. The deterministic rules stay in charge, so a fooled model means one extra approval, never an open door.
+
+### What it does not stop
+
+- **Reading a real `.env` or key file** inside the project is allowed, so the agent and its AI provider can see it. Sending it out with a command is held.
+- **Code in your tests.** After your yes, the agent can change a test and run it again in that session.
+- **Other folders.** An agent started in a folder without `init` is not checked.
+- **Programs that are already running:** text an agent types into them is not checked.
 
 ## The dashboard
 

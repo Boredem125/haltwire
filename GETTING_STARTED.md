@@ -1,6 +1,6 @@
 # Getting Started
 
-A step-by-step setup for running the AI Agent Sandbox connector on your own laptop.
+How to run haltwire from its source code. To just use it, follow the [README](README.md): `npx haltwire init` is all you need.
 
 ## What you need first
 
@@ -85,17 +85,18 @@ claude
 
 Now use Claude Code however you normally would. The difference:
 
-- Safe commands (`ls`, `git status`, `npm test`) run silently — no interruption
-- Anything privileged (installing packages, running arbitrary shell) **pauses**
-  and shows up in your `sandbox watch` terminal
-- You press **`a`** to approve or **`d`** to deny — the command runs *outside*
-  the agent, and its output is handed back so the agent keeps going
+- Everyday commands (`ls`, `grep`, `git add`, `git commit`) run without a question
+- Tests and builds ask once per session
+- Anything else (installing packages, running arbitrary shell) **asks first**: in
+  the Claude window, or in your `sandbox watch` terminal for riskier steps
+- In `watch` you press **`a`** to approve or **`d`** to deny — the command runs
+  *outside* the agent, and its output is handed back so the agent keeps going
 - Every file the agent modifies or deletes is saved and restorable
 
 ### Try it
 
 Ask Claude: *"Run `whoami` and tell me who I am."*
-→ It appears in your watch terminal → press `a` → Claude reports the result.
+→ Claude shows its own Yes/No question with haltwire's reason → say yes → Claude reports the result.
 
 That's the whole loop.
 
@@ -156,12 +157,12 @@ Codex CLI (docs/CODEX.md).
   Re-run the activate command from step 2, or use `python -m sandbox.cli.main` instead.
 - **`python` opens the Microsoft Store (Windows)** — Python isn't on PATH.
   Reinstall from python.org with "Add to PATH" ticked, or use the full path.
-- **The agent's command just hangs** — you probably don't have `sandbox watch .`
-  running in another terminal to approve it. Start it.
+- **The agent's command just hangs** — it is waiting for you. Look for a question in
+  the Claude window, or open `sandbox watch .` in another terminal.
 - **Nothing gets intercepted** — make sure you ran `sandbox init .` *in the same
   folder* where the agent is running, and that you started the agent *after* init.
 
-Full technical reference: [docs/CONNECTOR.md](docs/CONNECTOR.md)
+More: [README](README.md) · [Codex](docs/CODEX.md) · [SECURITY.md](SECURITY.md)
 
 ---
 
