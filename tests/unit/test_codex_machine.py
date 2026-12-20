@@ -129,6 +129,26 @@ def test_the_rights_probe_sees_an_ordinary_users_own_file(tmp_path):
     assert not cm._user_can_change(system) and cm._owner_is_admin(system)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows tools")
+def test_the_administrator_step_ignores_the_environment(tmp_path, monkeypatch):
+    """A user's program can change these; the elevated install must not run its icacls.exe."""
+    for name in ("SystemRoot", "windir", "ProgramData", "PATH"):
+        monkeypatch.setenv(name, str(tmp_path))
+    started = []
+
+    def record(argv, **_):
+        started.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cm.subprocess, "run", record)
+    cm._lock(tmp_path)
+    assert len(started) == 2
+    for exe in started:
+        assert Path(exe).is_file() and tmp_path not in Path(exe).parents
+        assert cm._owner_is_admin(Path(exe)) and not cm._user_can_change(Path(exe))
+    assert tmp_path not in cm._program_data().parents and cm._program_data() != tmp_path
+
+
 # --- the two hooks together ------------------------------------------------------------
 
 def _main(monkeypatch, capsys, argv, payload):

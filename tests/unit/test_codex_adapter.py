@@ -521,7 +521,7 @@ class TestLiveCommandRun:
         result = subprocess.run(
             f'cmd.exe /C "{cmd}"',
             input=payload, capture_output=True, text=True, timeout=30,
-            cwd=str(project_dir), shell=True,
+            cwd=str(project_dir),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
         parsed = json.loads(result.stdout)
@@ -539,7 +539,7 @@ class TestLiveCommandRun:
         result = subprocess.run(
             f'cmd.exe /C "{cmd}"',
             input=payload, capture_output=True, text=True, timeout=30,
-            cwd=str(project_dir), shell=True,
+            cwd=str(project_dir),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
         parsed = json.loads(result.stdout)
@@ -553,7 +553,7 @@ class TestLiveCommandRun:
         result = subprocess.run(
             f'cmd.exe /C "{cmd}"',
             input="not json at all", capture_output=True, text=True, timeout=30,
-            cwd=str(project_dir), shell=True,
+            cwd=str(project_dir),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
         parsed = json.loads(result.stdout)
@@ -644,7 +644,8 @@ async def test_a_folder_without_haltwire_is_left_alone(tmp_path, tool, tool_inpu
     "*** Add File: .codex./hooks.json", "*** Add File: .sandbox /policy.json",
     "*** Add File: .sandbox::$INDEX_ALLOCATION/policy.json", "*** Add File: src/../.git/hooks/x",
     "*** Add File: D:evil.txt", "*** Add File: a\x1cb", "*** Delete File: .codex./hooks.json",
-    "*** Add File: \\\\localhost\\C$\\evil.txt",
+    pytest.param("*** Add File: \\\\localhost\\C$\\evil.txt", marks=pytest.mark.skipif(
+        sys.platform != "win32", reason="a network path on Windows, an ordinary file name elsewhere")),
     # Codex keeps a lone CR inside the line (streaming_parser.rs:143); never guess about it.
     "*** Add File: safe.txt\n+ok\r*** Add File: .codex/hooks.json",
 ])

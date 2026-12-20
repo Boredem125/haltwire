@@ -95,6 +95,18 @@ def _program_data() -> Path:
         ctypes.windll.ole32.CoTaskMemFree(out)
 
 
+def _system32() -> Path:
+    """System32, asked from Windows. This runs as administrator, and a user's own
+    program can change SystemRoot in the user's environment to point elsewhere."""
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    if not 0 < size < len(buf):
+        raise MachineInstallError("Windows did not give its system folder")
+    return Path(buf.value)
+
+
 def system_folders() -> list[Path]:
     """The folders that must be locked, outermost first. The last one holds both files."""
     if sys.platform == "win32":
@@ -176,7 +188,7 @@ def _lock(path: Path) -> None:
         os.chown(path, 0, 0)
         path.chmod(0o755 if path.is_dir() else 0o644)
         return
-    icacls = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "icacls.exe")
+    icacls = str(_system32() / "icacls.exe")
     inherit = "(OI)(CI)" if path.is_dir() else ""
     for args in (["/setowner", "*S-1-5-32-544"],
                  ["/inheritance:r", "/grant:r", f"*S-1-5-32-544:{inherit}F",
