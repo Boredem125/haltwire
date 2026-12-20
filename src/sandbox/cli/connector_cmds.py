@@ -323,23 +323,32 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
 @click.option("--claude/--no-claude", default=True, help="Merge Claude Code settings hook.")
 @click.option("--mcp/--no-mcp", default=True, help="Write .mcp.json for the MCP channel.")
 @click.option("--codex", is_flag=True, help="Print a Codex ~/.codex/config.toml snippet.")
+@click.option("--codex-hooks", is_flag=True, help="Write .codex/hooks.json so haltwire checks Codex's own tools.")
+@click.option("--codex-machine", is_flag=True,
+              help="Check Codex in every haltwire project on this machine, without trust steps. "
+                   "Needs administrator rights; does not set up a folder.")
 @click.option("--agy", is_flag=True, help="Write .agents/hooks.json for Antigravity (agy).")
 @click.option("--gemini", is_flag=True, help="Write .gemini/settings/hooks.json for Gemini CLI (experimental).")
 @click.option("--auto-allow", is_flag=True, help="Let the connector emit allow decisions (bypasses Claude Code's own prompt).")
 @click.option("--versioning/--no-versioning", default=True,
               help="Record the policy as the first approved version (change control and drift detection).")
 @click.option("--no-canaries", is_flag=True, help="Skip planting canary tripwire files.")
-def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, agy: bool, gemini: bool, auto_allow: bool, versioning: bool, no_canaries: bool) -> None:
+def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, auto_allow: bool, versioning: bool, no_canaries: bool) -> None:
     """Initialize the sandbox connector in a folder."""
     import shutil as _shutil
     from pathlib import Path as _Path
+
+    if codex_machine:
+        # Only this: setting up a folder as administrator would leave files the user can't change.
+        _codex_machine(install=True)
+        return
 
     from sandbox.connector.install import init_folder
 
     from sandbox.connector.install import InstallLayoutError
 
     try:
-        result = init_folder(path, claude=claude, mcp=mcp, codex=codex, agy=agy, gemini=gemini, auto_allow=auto_allow, no_canaries=no_canaries)
+        result = init_folder(path, claude=claude, mcp=mcp, codex=codex, codex_hooks=codex_hooks, agy=agy, gemini=gemini, auto_allow=auto_allow, no_canaries=no_canaries)
     except InstallLayoutError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -397,6 +406,17 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, agy: bool, gemini:
         if " " in _sys.executable:
             click.echo("  WARNING: interpreter path has spaces; if Gemini CLI hooks fail, "
                        "reinstall uv tools to a path without spaces.", err=True)
+    if result.get("codex_hooks"):
+        click.echo(f"  codex:    {result['codex_hooks']}")
+        from sandbox.connector.codex_machine import state as _machine_state
+
+        if _machine_state() == "locked":
+            click.echo("  The machine-wide Codex hook already covers this folder; this one steps back.")
+        else:
+            click.echo("\nCodex does NOT use these checks until you do both, once, in this folder:\n"
+                       "  1. Start `codex` and trust the project when it asks.\n"
+                       "  2. Type /hooks in Codex and trust the haltwire hook.\n"
+                       "Then ask Codex to run `git status`: an ALLOW line in `watch` means it works.")
     if result["codex_snippet"]:
         click.echo("\nAdd this to ~/.codex/config.toml:\n")
         click.echo(result["codex_snippet"])
@@ -407,6 +427,14 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, agy: bool, gemini:
     if _cli_name not in ("sandbox", "haltwire"):
         _cli_name = "haltwire"
     click.echo(f"\nRun `{_cli_name} watch` in another terminal to approve escalations.")
+
+    from sandbox.connector.codex_machine import state as _codex_state
+
+    if _codex_state() == "locked":
+        click.echo("\nCodex: covered by the machine-wide hook.")
+    elif not codex_hooks and _shutil.which("codex"):
+        click.echo(f"\nCodex detected, and not checked yet. Run `{_cli_name} init --codex-machine` once as "
+                   f"administrator, or `{_cli_name} init --codex-hooks` for this folder only.")
 
     # Auto-detect hint for Antigravity/Gemini
     if not agy:
@@ -607,6 +635,7 @@ def status_cmd(path: str, as_json: bool) -> None:
     click.echo(f"Runners:  {_describe_runners(layout)}")
     click.echo(f"Managed:  {'yes' if managed else 'no'}")
     click.echo(f"Locked:   {'yes' if locked else 'no'}")
+    click.echo(f"Codex:    {_codex_status(layout)}")
     if quarantined:
         click.echo(f"FROZEN:   yes ({quarantine_kind})")
         # Show AI explanation: prefer explanation_id from quarantine.json,
@@ -1548,12 +1577,56 @@ def explain_cmd(request_id: str, path: str, as_json: bool) -> None:
         click.echo(f"Signature: {rec['signature'][:32]}... (Ed25519, verifiable)")
 
 
+def _codex_machine(*, install: bool) -> None:
+    """Install or remove the machine-wide Codex hook, and say what it means."""
+    from sandbox.connector import codex_machine as cm
+
+    try:
+        if install:
+            path = cm.install()
+            click.echo(f"Codex hook installed for the whole machine: {path}")
+            click.echo("Only administrators can change it, and Codex asks for no trust step.")
+            click.echo("It checks folders where you ran `haltwire init` and leaves others alone.")
+            click.echo("Before you remove haltwire itself, run `haltwire uninstall --codex-machine`: "
+                       "Codex stops every tool call when the hook can't start.")
+        elif cm.remove():
+            click.echo("Machine-wide Codex hook removed. Codex is no longer checked, except in "
+                       "folders with their own trusted hook.")
+        else:
+            click.echo("There was no machine-wide Codex hook.")
+    except (cm.MachineInstallError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _codex_status(layout) -> str:
+    from sandbox.connector.codex_machine import state
+
+    machine = state()
+    if machine == "locked":
+        return "checked (machine-wide hook)"
+    if machine == "unlocked":
+        return ("NOT SAFE: the machine-wide hook can be changed without administrator rights; run "
+                "`haltwire init --codex-machine` again as administrator")
+    hooks = layout.root / ".codex" / "hooks.json"
+    try:
+        if "codex_pretooluse.py" in hooks.read_text(encoding="utf-8"):
+            return "project hook written; works only after you trust it in Codex (/hooks)"
+    except (OSError, ValueError):
+        pass
+    return "not checked"
+
+
 @click.command("uninstall")
 @click.argument("path", default=".")
 @click.option("--keep-data", is_flag=True, help="Leave .sandbox/ data in place (only remove hooks).")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
-def uninstall_cmd(path: str, keep_data: bool, yes: bool) -> None:
+@click.option("--codex-machine", is_flag=True,
+              help="Remove only the machine-wide Codex hook. Needs administrator rights.")
+def uninstall_cmd(path: str, keep_data: bool, yes: bool, codex_machine: bool) -> None:
     """Remove the connector from a folder (hooks + optionally data)."""
+    if codex_machine:
+        _codex_machine(install=False)
+        return
     from sandbox.connector.install import uninstall_folder
 
     if not keep_data and not yes:

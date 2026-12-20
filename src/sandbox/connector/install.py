@@ -435,6 +435,7 @@ def init(
     claude: bool = True,
     mcp: bool = True,
     codex: bool = False,
+    codex_hooks: bool = False,
     auto_allow: bool = False,
     agy: bool = False,
     gemini: bool = False,
@@ -499,6 +500,15 @@ def init(
 
     codex_snippet = codex_config_snippet(layout) if codex else None
 
+    codex_hooks_path = None
+    if codex_hooks:
+        from sandbox.connector.codex_install import write_hooks_json
+
+        try:
+            codex_hooks_path = write_hooks_json(layout.root)
+        except ValueError as exc:  # unreadable hooks.json, or a path shells would expand
+            raise InstallLayoutError(str(exc)) from exc
+
     agy_hooks_path = None
     if agy:
         agy_hooks_path = write_agy_hooks(layout, session.get("python"))
@@ -514,6 +524,7 @@ def init(
         "settings": str(settings_path) if settings_path else None,
         "mcp_json": str(mcp_json_path) if mcp_json_path else None,
         "codex_snippet": codex_snippet,
+        "codex_hooks": str(codex_hooks_path) if codex_hooks_path else None,
         "agy_hooks": str(agy_hooks_path) if agy_hooks_path else None,
         "gemini_hooks": str(gemini_hooks_path) if gemini_hooks_path else None,
         "policy": str(layout.policy_file),
@@ -1132,6 +1143,9 @@ def uninstall(root: str | Path, *, keep_data: bool = False) -> dict[str, Any]:
     # Remove our hooks from .agents/hooks.json and .gemini/settings/hooks.json
     _remove_agy_hooks(layout)
     _remove_gemini_hooks(layout)
+    from sandbox.connector.codex_install import remove_hooks_json
+
+    remove_hooks_json(layout.root)
 
     data_removed = False
     if not keep_data and layout.base.exists():

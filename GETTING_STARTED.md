@@ -7,7 +7,7 @@ A step-by-step setup for running the AI Agent Sandbox connector on your own lapt
 - **Python 3.12 or newer** — check with `python --version`
   (Windows: install from [python.org](https://www.python.org/downloads/) and tick "Add Python to PATH")
 - **Git** — to clone the repo
-- An AI agent you already use -- **Claude Code** is the smoothest fit (full hooks). Codex, Cursor and Windsurf are covered only through haltwire's MCP tools; their built-in shell and file tools are not intercepted by MCP alone
+- An AI agent you already use -- **Claude Code** is the smoothest fit (full hooks). Codex CLI has hooks too (see docs/CODEX.md). Cursor and Windsurf are covered only through haltwire's MCP tools; their built-in shell and file tools are not intercepted by MCP alone
 
 ## 1. Get the code
 
@@ -129,11 +129,10 @@ sandbox policy set-trigger read_outside escalate .
 
 ---
 
-## Using it with Codex / Cursor / Windsurf (instead of Claude Code)
+## Using it with Cursor / Windsurf (instead of Claude Code)
 
 Those speak **MCP**. When you run `sandbox init .` it writes an `.mcp.json`
-already; for Codex, run `sandbox init . --codex` to also print the snippet to
-add to `~/.codex/config.toml`. Then in the agent, use the sandbox tools:
+already. In the agent, use the sandbox tools:
 
 - `run_privileged("<command>", "<why>")` — run a privileged command, get output
 - `request_path_access("<path>", "write", "<why>", "<content>")` — file ops outside the folder
@@ -143,10 +142,11 @@ You still keep `sandbox watch .` open to approve them.
 
 **Important limitation:** MCP tools alone do not enforce checks on
 everything the agent does. Each agent also has its own built-in shell and
-file tools (Codex's `shell`, Cursor's terminal, Windsurf's actions) that
+file tools (Cursor's terminal, Windsurf's actions) that
 are not intercepted by MCP. The MCP tools only govern work the agent
 routes through them. For full coverage, the agent needs hooks that check
-every tool call before it runs: today Claude Code and Antigravity (`--agy`).
+every tool call before it runs: today Claude Code, Antigravity (`--agy`) and
+Codex CLI (docs/CODEX.md).
 
 ---
 

@@ -4,7 +4,7 @@
 
 > An AI agent having a *capability* is not the same as it having *authority*.
 
-Works with **Claude Code** (full hooks) and **Antigravity / agy** (`--agy`). Gemini CLI hooks are experimental (`--gemini`). Codex, Cursor and Windsurf are covered only through haltwire's MCP tools; their built-in shell and file tools are not intercepted.
+Works with **Claude Code** (full hooks) and **Antigravity / agy** (`--agy`). **Codex CLI** is covered too, with one extra step ([Codex](#codex)). Gemini CLI hooks are experimental (`--gemini`). Cursor and Windsurf are covered only through haltwire's MCP tools; their built-in shell and file tools are not intercepted. Tools that run their own tools, such as OpenCode, are not covered yet.
 
 ## Install
 
@@ -190,6 +190,23 @@ haltwire unfreeze . --reviewer <your-id>
 
 Only a reviewer with a pinned signing key can unfreeze. That key lives outside the project, where the agent cannot read it, so the agent cannot unfreeze itself. Each unfreeze is a signed audit record. For a folder set up before 0.1.5, pin yourself once with `haltwire keys pin <your-id>`.
 
+## Codex
+
+Run `haltwire init` in your project, then connect Codex in one of two ways:
+
+```bash
+haltwire init --codex-machine   # once, as administrator (sudo): every haltwire project
+haltwire init --codex-hooks     # this project only
+```
+
+With `--codex-hooks`, Codex ignores haltwire without a warning until you trust
+the project and then the hook (`/hooks` in Codex). `--codex-machine` needs no
+trust step. `haltwire status .` shows which one is active.
+
+Holds for Codex are answered in `haltwire watch`. Before you remove haltwire,
+run `haltwire uninstall --codex-machine` as administrator: Codex stops every
+tool call when the hook can't start. Details and limits: [docs/CODEX.md](docs/CODEX.md).
+
 ## Useful commands
 
 ```bash
@@ -210,7 +227,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.7   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.8   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.

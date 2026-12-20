@@ -26,3 +26,14 @@ def _isolated_key_home(tmp_path_factory, monkeypatch):
 def _notify_off(monkeypatch):
     """Suppress desktop notifications in every test so pop-ups never fire."""
     monkeypatch.setenv("HALTWIRE_NOTIFY", "off")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_codex_machine_hook(tmp_path_factory, monkeypatch):
+    """A machine-wide Codex hook installed on this computer must not change a test: look for it
+    in an empty place, and have hooks started as subprocesses judge every call themselves."""
+    from sandbox.connector import codex_machine
+
+    nowhere = tmp_path_factory.mktemp("codexsys") / "absent"
+    monkeypatch.setattr(codex_machine, "system_folders", lambda: [nowhere])
+    monkeypatch.setenv("HALTWIRE_CODEX_PROJECT_HOOK", "always")
