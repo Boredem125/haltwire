@@ -340,6 +340,13 @@ def main():
         sys.stdout.flush()
         sys.exit(0)
 
+    # Do not save a prompt or write the error log without search protection.
+    try:
+        from sandbox.connector.layout import FolderLayout
+        FolderLayout(root).ensure_private_ignores()
+    except Exception:
+        sys.exit(0)
+
     # Cap at 2000 chars
     prompt = prompt[:2000]
 

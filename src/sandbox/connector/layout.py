@@ -6,9 +6,43 @@ approver, and the tests never disagree about where something lives.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 FOLDER_NAME = ".sandbox"
+PRIVATE_DIRS = ("originals", "changes", "escalations", "audit", "logs", "state", "tmp")
+IGNORE_FILES = (".gitignore", ".ignore")
+
+
+def is_private_dir(path: Path) -> bool:
+    return path.parent.name.casefold() == FOLDER_NAME and path.name.casefold() in PRIVATE_DIRS
+
+
+def _ensure_ignore(path: Path) -> None:
+    # Preserve comments, custom rules and line endings byte for byte. Never
+    # follow a link to another file when adding our rule.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        try:
+            with path.open("xb") as f:
+                f.write(b"*\n")
+            return
+        except FileExistsError:
+            info = path.lstat()  # another hook created it
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(f"Unsafe ignore file: {path}")
+    data = path.read_bytes()
+    # A later negation takes precedence, so the blanket rule must follow it.
+    for line in reversed(data.splitlines()):
+        if line == b"*":
+            return
+        if line.startswith(b"!"):
+            break
+    with path.open("ab") as f:
+        if data and not data.endswith(b"\n"):
+            f.write(b"\n")
+        f.write(b"*\n")
 
 
 class FolderLayout:
@@ -96,22 +130,23 @@ class FolderLayout:
     def exists(self) -> bool:
         return self.base.is_dir()
 
+    def ensure_private_ignores(self) -> None:
+        """Protect new and pre-upgrade folders before hooks store runtime data."""
+        if self.base.is_symlink() or self.base.is_junction():
+            raise OSError(f"Unsafe runtime directory: {self.base}")
+        for name in PRIVATE_DIRS:
+            folder = self.base / name
+            if folder.is_symlink() or folder.is_junction():
+                raise OSError(f"Unsafe runtime directory: {folder}")
+            if not folder.is_dir():
+                folder.mkdir(parents=True, exist_ok=True)
+            for filename in IGNORE_FILES:
+                _ensure_ignore(folder / filename)
+
     def ensure_dirs(self) -> None:
         """Create the full directory skeleton (idempotent)."""
-        for d in (
-            self.base,
-            self.hooks_dir,
-            self.state_dir,
-            self.pending_dir,
-            self.claimed_dir,
-            self.done_dir,
-            self.out_dir,
-            self.audit_dir,
-            self.logs_dir,
-            self.originals_dir,
-            self.changes_dir,
-            self.tmp_dir,
-        ):
+        self.ensure_private_ignores()
+        for d in (self.hooks_dir, self.pending_dir, self.claimed_dir, self.done_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     @classmethod

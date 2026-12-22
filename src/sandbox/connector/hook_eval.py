@@ -189,6 +189,7 @@ def _input_problem(payload: Any) -> str | None:
 
 def _bad_input(layout: FolderLayout, problem: str) -> dict[str, Any]:
     """Deny an unreadable call and record it; never classify it as a tool."""
+    layout.ensure_private_ignores()
     _audit(layout, _read_session(layout).get("session_id", ""), {
         "event": "denied", "tool": "", "reason_code": "BAD_INPUT",
         "reason": f"unreadable hook input: {problem}",
@@ -242,6 +243,10 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     from sandbox.connector.policy_versions import enforced_policy
     from sandbox.connector.risk import assess
 
+    try:
+        layout.ensure_private_ignores()
+    except OSError:
+        return _pre_output("deny", "SANDBOX_PROTECT: cannot protect private runtime folders")
     problem = _input_problem(payload)
     if problem is not None:
         return _bad_input(layout, problem)
@@ -1914,6 +1919,7 @@ def _quiet_note(policy: FolderPolicy) -> str:
 
 def session_start_context(layout: FolderLayout) -> str:
     """The paragraph injected at session start telling the agent about the sandbox."""
+    layout.ensure_private_ignores()
     policy = load_policy(layout.policy_file)
     t = policy.triggers
     return (
@@ -1956,6 +1962,7 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
 
+    layout.ensure_private_ignores()
     # A failed call sends its output as `error`. Give it the shape of a normal
     # response, so the same canary scan and change detection cover it.
     failed = payload.get("hook_event_name") == "PostToolUseFailure"

@@ -573,13 +573,6 @@ def _git_toplevel(root: Path) -> Path | None:
         return None
 
 
-def _write_state_gitignore(layout: FolderLayout) -> None:
-    """Write .sandbox/state/.gitignore containing '*' so state files are never staged."""
-    gi = layout.state_dir / ".gitignore"
-    gi.parent.mkdir(parents=True, exist_ok=True)
-    gi.write_text("*\n", encoding="utf-8")
-
-
 def _existing_canaries_valid(layout: FolderLayout) -> dict | None:
     """Load existing canaries.json and verify planted hashes still match.
 
@@ -809,9 +802,6 @@ def _plant_canaries(layout: FolderLayout, session_id: str) -> dict | None:
             # Write proof to key home (outside agent-writable workspace)
             _write_keyhome_planted(layout, canaries.get("_planted_hashes", {}))
 
-        # Write .sandbox/state/.gitignore
-        _write_state_gitignore(layout)
-
         # Add decoy paths to git exclude (handles worktrees, monorepos)
         exclude_path = _git_exclude_path(layout.root)
         if exclude_path is not None:
@@ -975,8 +965,6 @@ def init_folder(root: str | Path, *, no_canaries: bool = False, **kwargs) -> dic
         # Disable canaries: remove existing decoys and canaries.json
         _remove_canaries(layout)
         result["canaries_planted"] = False
-    # Always write .sandbox/state/.gitignore
-    _write_state_gitignore(layout)
     return result
 
 

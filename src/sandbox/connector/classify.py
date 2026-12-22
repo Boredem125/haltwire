@@ -35,9 +35,9 @@ from functools import lru_cache
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
-from sandbox.connector.layout import FolderLayout
+from sandbox.connector.layout import PRIVATE_DIRS, FolderLayout
 from sandbox.connector import keyhome, read_deny, runners, shellwords
 from sandbox.connector.policy import _PROTECT_SHELL_PATTERNS, FolderPolicy
 from sandbox.fs.containment import is_contained
@@ -60,6 +60,10 @@ _KEY_SEQS: tuple[tuple[str, ...], ...] = (
     (".sandbox", "state", "task.txt"),
     (".sandbox", "state", "canary_taint.json"),
     (".sandbox", "state", "explanations"),
+)
+# A snapshot, diff, command or prompt stays private even without read.deny_globs.
+_PRIVATE_READ_SEQS = _KEY_SEQS + tuple(
+    (".sandbox", name) for name in PRIVATE_DIRS
 )
 # Agent configuration: writing these could add an MCP server, rename one to
 # borrow the sandbox's trust, or switch the hooks off.
@@ -166,11 +170,6 @@ def classify(
             reason_code="DENY_TOOL",
         )
 
-    # The escalation channel is never gated — an infinite regress otherwise.
-    # Exact prefix only: a server named "sandbox_evil" is a third-party server.
-    if tool_name.startswith(SANDBOX_MCP_PREFIX):
-        return Classification("allow", "", reason="sandbox MCP tool", reason_code="ALLOW")
-
     if tool_name in _SHELL_TOOLS:
         return _classify_shell(tool_input, policy, blocklist,
                                "pwsh" if tool_name == "PowerShell" else "bash",
@@ -184,6 +183,13 @@ def classify(
 
     if tool_name in _NETWORK_TOOLS:
         return _classify_network(tool_name, tool_input, policy)
+
+    # File arguments can also arrive through extensions, including our own MCP server.
+    if _private_argument(tool_input, base):
+        return Classification("deny", "read_outside", reason="protected path: private haltwire data",
+                              reason_code="SANDBOX_PROTECT")
+    if tool_name.startswith(SANDBOX_MCP_PREFIX):
+        return Classification("allow", "", reason="sandbox MCP tool", reason_code="ALLOW")
 
     # Any other tool that is given a blocked file, such as an MCP file server.
     unread = read_deny.argument_hit(tool_input, policy.read.deny_globs, str(layout.root), base)
@@ -1512,12 +1518,47 @@ def _protected_write(target: str, layout: FolderLayout, base: str) -> str:
     return ""
 
 
+def _private_argument(args: dict[str, Any], base: str) -> bool:
+    """Check whole argument values, never substrings of a message or document."""
+    pending: list[Any] = [args]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+        elif isinstance(value, str) and value:
+            path = value.strip()
+            if path.lower().startswith("file://"):
+                path = unquote(path[7:])
+                path = re.sub(r"^/(?=[A-Za-z]:)", "", path)
+            elif re.match(r"^[A-Za-z][A-Za-z0-9+.\-]+://", path):
+                continue  # A URI scheme, excluding a Windows drive like C://.
+            path = keyhome.strip_device(os.path.expanduser(path))
+            # A sentence containing an absolute path isn't itself an absolute
+            # path. A real relative directory with spaces is still checked.
+            if not os.path.isabs(path):
+                head, sep, _ = path.partition("/")
+                if sep and " " in head.rstrip(". ") and not Path(base, head).is_dir():
+                    continue
+            # Resolve the value as a single path, including its literal prefix
+            # before a wildcard. No network filesystem probes.
+            for parts in keyhome._reading_comps(path, base, resolve=not keyhome.is_network_path(path)):
+                for i, part in enumerate(parts[:-1]):
+                    if part != ".sandbox" and not _alias_of(part, ".sandbox"):
+                        continue
+                    directory = _norm_component(parts[i + 1])
+                    if any(_comp_match(directory, name, dot_rule=False) for name in PRIVATE_DIRS):
+                        return True
+    return False
+
+
 def _reads_keys(
     tool_name: str, tool_input: dict[str, Any], target: str, layout: FolderLayout, base: str
 ) -> str:
     """Label of the protected path a read-class call reaches, else ''.
 
-    Read: the signing seeds. Grep/Glob: any search rooted in `.sandbox/`
+    Read: private runtime data. Grep/Glob: any search rooted in `.sandbox/`
     (which contains them), by path or by pattern.
     """
     # The key home (ADR 0007 1.4) is denied to every read tool, not the read_outside trigger.
@@ -1536,14 +1577,19 @@ def _reads_keys(
             if keyhome.touches(v, base, search=searching and v == target):
                 return "key home"
     comps_list: list[list[str]] = []
-    if target:
-        rel = _rel_components(layout, target, base)
-        if rel is not None:
-            comps_list.append(rel)
+    if target or searching:
+        # Include the implicit search root and resolve directory links, including
+        # links into a different worktree's private data.
+        try:
+            resolved = (Path(base) / (target or ".")).resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            return ".sandbox (cannot resolve path)"
+        comps_list.append(_raw_components(str(resolved)))
         comps_list.append(_raw_components(target))
+        comps_list.append(_fold_dots(_raw_components(target)))
     if tool_name == "Read":
         for comps in comps_list:
-            seq = _seq_hit(comps, _KEY_SEQS, dot_rule=False)
+            seq = _seq_hit(comps, _PRIVATE_READ_SEQS, dot_rule=False)
             if seq:
                 return "/".join(seq)
         return ""
@@ -1553,7 +1599,20 @@ def _reads_keys(
             expanded = _brace_expand(pat)
         except ValueError:
             return ".sandbox (pattern too large to check)"
-        comps_list.extend(_fold_dots(_raw_components(e)) for e in expanded)
+        for pattern in expanded:
+            comps_list.append(_fold_dots(_raw_components(pattern)))
+            # A Glob/Grep pattern can name a linked directory without a path field.
+            prefix = []
+            for part in Path(pattern).parts:
+                if any(ch in part for ch in "*?["):
+                    break
+                prefix.append(part)
+            if prefix:
+                try:
+                    resolved = Path(base, target, *prefix).resolve(strict=False)
+                except (OSError, ValueError, RuntimeError):
+                    return ".sandbox (cannot resolve pattern)"
+                comps_list.append(_raw_components(str(resolved)))
     for comps in comps_list:
         if _seq_hit(comps, ((".sandbox",),)):
             return ".sandbox"

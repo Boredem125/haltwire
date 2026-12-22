@@ -205,6 +205,7 @@ Add the files to `read.deny_globs` in `.sandbox/policy.json`. It works from the 
 - A name without `/` counts at any depth. A path with `/` counts from the project folder.
 - The agent's file tools, shell commands and MCP tools that name such a file are refused (`READ_DENIED`), under any spelling and through links.
 - The list is empty by default. Before 0.1.10 the setting was accepted but did nothing.
+- Even with an empty list, haltwire protects its private copies, diffs, prompts, logs and approval data. It adds `.gitignore` and `.ignore` rules inside the private folders so searches that respect those rules skip them. `Glob` can still show file names, but it does not return file contents. The policy file remains visible.
 - **Limits:** a search or `git diff` over the whole project, or over a folder further up, can still show a line from a blocked file, and a command you approve can read anything.
 
 ## Pop-up notifications

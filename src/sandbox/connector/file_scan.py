@@ -17,6 +17,8 @@ from typing import Any, NamedTuple
 
 import structlog
 
+from sandbox.connector.layout import IGNORE_FILES, is_private_dir
+
 logger = structlog.get_logger(__name__)
 
 _DEFAULT_IGNORE_DIRS = (".sandbox_logs", ".trash", "broker_out")
@@ -60,6 +62,8 @@ class SessionRecorder:
         for root, dirs, files in os.walk(self._jail_dir):
             dirs[:] = [d for d in dirs if d not in self._ignore_dirs]
             for f in files:
+                if f in IGNORE_FILES and is_private_dir(Path(root)):
+                    continue
                 yield os.path.relpath(os.path.join(root, f), self._jail_dir)
 
     def _stat_file(self, rel: str) -> FileStat | None:

@@ -364,7 +364,10 @@ class FolderBroker:
                 base.update(state="failed", exit_code=1, stdout="",
                             stderr=f"path does not exist: {path}")
             elif p.is_dir():
-                names = sorted(os.listdir(p))
+                from sandbox.connector.layout import IGNORE_FILES, is_private_dir
+
+                private = is_private_dir(p.resolve())
+                names = sorted(n for n in os.listdir(p) if not private or n not in IGNORE_FILES)
                 lines = []
                 for name in names:
                     child = p / name
