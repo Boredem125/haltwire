@@ -6,6 +6,7 @@ of github.com/openai/codex (commit ad29dc1).
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -70,9 +71,6 @@ class TestOutputSchema:
     def test_deny_includes_hook_event_name(self):
         assert ca._deny_hso("test")["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
 
-    def test_allow_includes_hook_event_name(self):
-        assert ca._allow_hso()["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
-
     def test_no_decision_includes_hook_event_name(self):
         hso = ca._no_decision()["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
@@ -82,7 +80,6 @@ class TestOutputSchema:
         allowed = {"continue", "decision", "hookSpecificOutput", "reason",
                    "stopReason", "suppressOutput", "systemMessage"}
         assert set(ca._deny_hso("test").keys()).issubset(allowed)
-        assert set(ca._allow_hso().keys()).issubset(allowed)
         assert set(ca._no_decision().keys()).issubset(allowed)
 
     def test_deny_reason_non_whitespace(self):
@@ -346,7 +343,7 @@ class TestDeadline:
         async def slow_eval(payload, layout):
             import asyncio
             await asyncio.sleep(10)
-            return ca._allow_hso()
+            return ca._no_decision()
         monkeypatch.setattr(ca, "pre_tool_use", slow_eval)
         out = await ca.evaluate(json.dumps(
             codex_payload("Bash", {"command": "ls"}, layout.root)))
@@ -377,8 +374,10 @@ class TestVerdicts:
         return {"hookSpecificOutput": hso}
 
     def test_allow(self):
+        # Codex counts a bare "allow" as a failed hook, and ours blocks on failure
+        # (output_parser.rs:456, seen live on 0.179.0). No decision lets the call go on.
         out = ca.from_claude(self._claude("allow"))
-        assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
 
     def test_deny(self):
         out = ca.from_claude(self._claude("deny", "blocked"))
@@ -660,3 +659,16 @@ async def test_windows_line_endings_are_still_fine(layout):
     patch = _SAFE.replace("\n", "\r\n")
     out = await ca.evaluate(json.dumps(codex_payload("apply_patch", {"command": patch}, layout.root)))
     assert "permissionDecision" not in out["hookSpecificOutput"]
+
+
+@pytest.mark.parametrize("command", ["cat README.md", "git status", "ls -la"])
+def test_an_everyday_command_never_gets_an_answer_codex_rejects(tmp_path, command):
+    """0.1.9: every quiet command of a template was refused in Codex."""
+    from sandbox.connector.install import init
+
+    init(tmp_path, claude=False, mcp=False, preset="solo")
+    (tmp_path / "README.md").write_text("hi", encoding="utf-8")
+    out = asyncio.run(ca.evaluate(json.dumps({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
+        "session_id": "s", "tool_input": {"command": command}})))
+    assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}

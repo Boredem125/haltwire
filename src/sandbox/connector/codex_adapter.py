@@ -13,7 +13,7 @@ Stdout JSON schema (additionalProperties:false top-level AND inside
   hookSpecificOutput): hooks/schema/generated/pre-tool-use.command.output
   .schema.json. hookEventName:"PreToolUse" is required.
 
-hookSpecificOutput.permissionDecision: "deny" or "allow".
+hookSpecificOutput.permissionDecision: "deny", or absent when the call may go on.
   "ask" sets invalid_reason, marks run failed, tool call continues
   (output_parser.rs:444 unsupported_pre_tool_use_hook_specific_output).
   Exit code 2 blocks with stderr reason (pre_tool_use.rs:285-299).
@@ -104,13 +104,6 @@ def _no_decision() -> dict[str, Any]:
     output_parser.rs:132-136: use_hook_specific_decision is false when
     permissionDecision, permissionDecisionReason and updatedInput are absent."""
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
-
-
-def _allow_hso() -> dict[str, Any]:
-    return {"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "allow",
-    }}
 
 
 def _deny_hso(reason: str) -> dict[str, Any]:
@@ -364,10 +357,10 @@ def from_claude(out: dict[str, Any]) -> dict[str, Any]:
         return _deny_hso(ERROR_REASON)
     decision = hso.get("permissionDecision")
     reason = str(hso.get("permissionDecisionReason") or "")
-    if decision is None:
+    # Codex treats a bare "allow" as a failed hook, and ours blocks on failure
+    # (output_parser.rs:456). Without a decision the call goes on under Codex's own settings.
+    if decision in (None, "allow"):
         return _no_decision()
-    if decision == "allow":
-        return _allow_hso()
     if decision == "deny":
         return _deny_hso(reason or "SANDBOX: denied by policy")
     if decision == "ask":
