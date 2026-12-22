@@ -17,19 +17,64 @@ Directory layout::
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import os
 import time
+from datetime import date, datetime
+from datetime import time as time_of_day
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import aiofiles
-import orjson
 
 from sandbox.models.audit import AuditFragment, AuditRecord, SessionSealRecord
-from sandbox.audit.chain import HashChain
+from sandbox.audit.chain import HashChain, load_json
 
 logger = logging.getLogger(__name__)
+
+
+def _audit_bytes(value: Any) -> bytes:
+    """Preserve the original sorted UTF-8 audit wire format, including float spelling."""
+    def encode(obj: Any) -> str:
+        if isinstance(obj, dict):
+            if not all(isinstance(k, str) for k in obj):
+                raise TypeError("audit keys must be strings")
+            return "{" + ",".join(
+                json.dumps(k, ensure_ascii=False) + ":" + encode(obj[k]) for k in sorted(obj)
+            ) + "}"
+        if isinstance(obj, (list, tuple)):
+            return "[" + ",".join(encode(item) for item in obj) + "]"
+        if isinstance(obj, float):
+            if not math.isfinite(obj):
+                return "null"
+            # Both encoders use shortest round-trip digits. The legacy writer
+            # uses fixed point at e-5 and never zero-pads a negative exponent.
+            text = json.dumps(obj)
+            if text.endswith("e-05"):
+                return format(Decimal(text), "f")
+            return text.replace("e-0", "e-")
+        if isinstance(obj, int) and not -(2**63) <= obj < 2**64:
+            raise TypeError("integer exceeds 64-bit audit range")
+        if isinstance(obj, datetime) and (offset := obj.utcoffset()) is not None:
+            # Legacy timestamps round zone seconds within the hour. Fractional
+            # seconds of the offset are discarded before formatting its sign.
+            seconds = offset.days * 86400 + offset.seconds if offset.seconds else 0
+            hours, rest = divmod(abs(seconds), 3600)
+            zone = f"{'-' if seconds < 0 else '+'}{hours:02}:{(rest + 30) // 60:02}"
+            obj = obj.replace(tzinfo=None).isoformat() + zone
+        elif isinstance(obj, (date, time_of_day)):
+            if isinstance(obj, time_of_day) and obj.tzinfo is not None:
+                raise TypeError("audit time must not have tzinfo")
+            obj = obj.isoformat()
+        if isinstance(obj, UUID):
+            obj = str(obj)
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+    return encode(value).encode("utf-8")
 
 
 class AuditSink:
@@ -77,16 +122,11 @@ class AuditSink:
 
                 # Link into the chain.
                 record.previous_record_hash = chain.current_hash
-                data_bytes = orjson.dumps(
-                    record.model_dump(exclude={"record_hash"}),
-                    option=orjson.OPT_SORT_KEYS,
-                )
+                data_bytes = _audit_bytes(record.model_dump(exclude={"record_hash"}))
                 record.record_hash = chain.add(data_bytes)
 
                 # Serialize the complete record (now including record_hash).
-                line = orjson.dumps(
-                    record.model_dump(), option=orjson.OPT_SORT_KEYS
-                )
+                line = _audit_bytes(record.model_dump())
 
                 t0 = time.monotonic()
                 async with aiofiles.open(records_path, mode="ab") as fh:
@@ -122,17 +162,17 @@ class AuditSink:
         fragments_dir.mkdir(parents=True, exist_ok=True)
 
         path = fragments_dir / f"{fragment.request_id}.json"
-        payload = orjson.dumps(fragment.model_dump(), option=orjson.OPT_SORT_KEYS)
+        payload = _audit_bytes(fragment.model_dump())
 
         if path.exists():
             # Append to existing fragment list for this request.
             async with aiofiles.open(path, mode="rb") as fh:
-                existing = orjson.loads(await fh.read())
+                existing = load_json(await fh.read())
             if isinstance(existing, list):
                 existing.append(fragment.model_dump())
             else:
                 existing = [existing, fragment.model_dump()]
-            payload = orjson.dumps(existing, option=orjson.OPT_SORT_KEYS)
+            payload = _audit_bytes(existing)
 
         async with aiofiles.open(path, mode="wb") as fh:
             await fh.write(payload)
@@ -156,7 +196,7 @@ class AuditSink:
             )
 
         async with aiofiles.open(fragments_path, mode="rb") as fh:
-            raw = orjson.loads(await fh.read())
+            raw = load_json(await fh.read())
 
         items: list[dict[str, Any]] = raw if isinstance(raw, list) else [raw]
         items.sort(key=lambda f: f.get("step_number", 0))
@@ -194,7 +234,7 @@ class AuditSink:
 
         # Summary hash = SHA-256(chain_hash || seal payload without summary_hash)
         seal_data = summary.model_dump(exclude={"summary_hash"})
-        seal_bytes = orjson.dumps(seal_data, option=orjson.OPT_SORT_KEYS)
+        seal_bytes = _audit_bytes(seal_data)
         import hashlib
 
         h = hashlib.sha256()
@@ -206,9 +246,7 @@ class AuditSink:
         session_dir.mkdir(parents=True, exist_ok=True)
         seal_path = session_dir / "seal.json"
         async with aiofiles.open(seal_path, mode="wb") as fh:
-            await fh.write(
-                orjson.dumps(summary.model_dump(), option=orjson.OPT_SORT_KEYS)
-            )
+            await fh.write(_audit_bytes(summary.model_dump()))
 
         logger.info(
             "audit.seal session=%s summary_hash=%s",
@@ -239,12 +277,12 @@ class AuditSink:
                 line = raw_line.strip()
                 if not line:
                     continue
-                obj = orjson.loads(line)
+                obj = load_json(line)
                 stored_hash = obj.get("record_hash", "")
                 # Reconstruct the data that was hashed: the record
                 # *without* the record_hash field, sorted-key serialized.
                 obj_copy = {k: v for k, v in obj.items() if k != "record_hash"}
-                data_bytes = orjson.dumps(obj_copy, option=orjson.OPT_SORT_KEYS)
+                data_bytes = _audit_bytes(obj_copy)
                 chain_records.append((data_bytes, stored_hash))
 
         verifier = HashChain()

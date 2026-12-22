@@ -18,6 +18,7 @@ security_incident    2555  injection flags or anomaly flags present
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 from datetime import datetime, timezone, timedelta
@@ -25,8 +26,8 @@ from pathlib import Path
 from typing import Any
 
 import aiofiles
-import orjson
 
+from sandbox.audit.chain import load_json
 from sandbox.models.audit import AuditRecord
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ class RetentionPolicy:
         seal_path = session_dir / "seal.json"
         if seal_path.exists():
             async with aiofiles.open(seal_path, mode="rb") as fh:
-                seal: dict[str, Any] = orjson.loads(await fh.read())
+                seal: dict[str, Any] = load_json(await fh.read())
 
             reason = seal.get("reason", "")
             if reason in ("kill_switch", "audit_failure"):
@@ -190,8 +191,8 @@ class RetentionPolicy:
                     if not line:
                         continue
                     try:
-                        obj = orjson.loads(line)
-                    except orjson.JSONDecodeError:
+                        obj = load_json(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
 
                     if obj.get("injection_flags") or obj.get("anomaly_flags"):
@@ -211,7 +212,7 @@ class RetentionPolicy:
         """Parse the ``sealed_at_utc`` timestamp from a seal file."""
         try:
             async with aiofiles.open(seal_path, mode="rb") as fh:
-                seal = orjson.loads(await fh.read())
+                seal = load_json(await fh.read())
             raw = seal.get("sealed_at_utc", "")
             if not raw:
                 return None

@@ -7,12 +7,25 @@ of a prior record (insertion, deletion, or modification) is detectable.
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 from pathlib import Path
-
-import orjson
+from typing import Any
 
 # Genesis constant -- a fixed starting point that anchors every chain.
 _GENESIS_HASH = "0" * 64
+
+
+def _finite_number(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise json.JSONDecodeError("invalid audit number", text, 0)
+    return value
+
+
+def load_json(data: bytes) -> Any:
+    """Read UTF-8 audit JSON without accepting NaN, Infinity or overflow."""
+    return json.loads(data.decode("utf-8"), parse_constant=_finite_number, parse_float=_finite_number)
 
 
 class HashChain:
@@ -60,8 +73,8 @@ class HashChain:
                 if not line:
                     continue
                 try:
-                    obj = orjson.loads(line)
-                except orjson.JSONDecodeError:
+                    obj = load_json(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     # Torn/partial line (only ever the last one in practice).
                     continue
                 h = obj.get("record_hash")
