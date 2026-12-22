@@ -15,7 +15,7 @@
 
 Several agents can work in one folder at the same time, with one policy and one audit log. Tested on Windows and Linux. macOS should work but has not been tested yet.
 
-**New in 0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
+**New in 0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
 
 ## Install
 
@@ -85,6 +85,8 @@ npx haltwire@latest init --preset solo --replace-policy
 
 **On 0.1.6 or older with Antigravity or Gemini CLI on Windows? Please update.** An agent could change its own hook file by spelling the path differently. Fixed in 0.1.7.
 
+**On 0.1.9 with Codex? Please update.** Codex refused everyday commands such as `cat README.md`, because it did not accept haltwire's answer. Fixed in 0.1.10.
+
 ## Next steps
 
 - **Turn on the AI judge** (optional, your own Gemini key): in `watch`, press `k`, paste the key, then press `j`. The header then shows `AI judge: on`.
@@ -140,7 +142,7 @@ Then run `haltwire verify .` to check the signed audit chain of everything you j
 
 ### What it does not stop
 
-- **Reading a real `.env` or key file** inside the project is allowed, so the agent and its AI provider can see it. Sending it out with a command is held.
+- **Reading a real `.env` or key file** inside the project is allowed unless you [block it](#block-files-from-being-read), so the agent and its AI provider can see it. Sending it out with a command is held.
 - **Code in your tests.** After your yes, the agent can change a test and run it again in that session.
 - **Other folders.** An agent started in a folder without `init` is not checked.
 - **Programs that are already running:** text an agent types into them is not checked.
@@ -191,6 +193,19 @@ haltwire policy templates
   over. It is refused when the folder has a second reviewer.
 
 Folders set up before 0.1.9 keep their policy and ask more often until you switch.
+
+## Block files from being read
+
+Add the files to `read.deny_globs` in `.sandbox/policy.json`. It works from the next tool call:
+
+```json
+"read": { "allow_prefixes": [], "deny_globs": [".env", "*.pem", "secrets/**"] }
+```
+
+- A name without `/` counts at any depth. A path with `/` counts from the project folder.
+- The agent's file tools, shell commands and MCP tools that name such a file are refused (`READ_DENIED`), under any spelling and through links.
+- The list is empty by default. Before 0.1.10 the setting was accepted but did nothing.
+- **Limits:** a search or `git diff` over the whole project, or over a folder further up, can still show a line from a blocked file, and a command you approve can read anything.
 
 ## Pop-up notifications
 
@@ -296,7 +311,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.9   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.10   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.

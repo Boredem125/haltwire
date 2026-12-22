@@ -1854,6 +1854,7 @@ def _recommended_action(reason_code: str) -> str:
     return {
         "WRITE_OUTSIDE": "Use the sandbox MCP tool request_path_access instead.",
         "WRITE_PROTECTED": "This path is protected and cannot be written.",
+        "READ_DENIED": "Continue without this file, or ask the user for what you need from it.",
         "NETWORK": "Use the sandbox MCP tool fetch_url instead.",
         "BLOCKLIST": "This command is categorically blocked — choose another approach.",
         "SANDBOX_PROTECT": "The .sandbox/ control plane cannot be modified.",

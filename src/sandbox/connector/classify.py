@@ -38,7 +38,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sandbox.connector.layout import FolderLayout
-from sandbox.connector import keyhome, runners, shellwords
+from sandbox.connector import keyhome, read_deny, runners, shellwords
 from sandbox.connector.policy import _PROTECT_SHELL_PATTERNS, FolderPolicy
 from sandbox.fs.containment import is_contained
 
@@ -185,6 +185,11 @@ def classify(
     if tool_name in _NETWORK_TOOLS:
         return _classify_network(tool_name, tool_input, policy)
 
+    # Any other tool that is given a blocked file, such as an MCP file server.
+    unread = read_deny.argument_hit(tool_input, policy.read.deny_globs, str(layout.root), base)
+    if unread:
+        return _read_denied(unread, "read_outside")
+
     # Any other MCP tool → treat as network unless allowlisted.
     if tool_name.startswith("mcp__"):
         server = tool_name.split("__", 2)[1] if "__" in tool_name else ""
@@ -314,6 +319,12 @@ def _everyday(command: str, shell: str, root: str, cwd: str, policy: FolderPolic
         return None
 
 
+def _read_denied(glob: str, trigger: str, **where: str) -> Classification:
+    return Classification(
+        "deny", trigger, reason=f"this folder's policy keeps the agent from reading it (read.deny_globs: {glob!r})",
+        reason_code="READ_DENIED", **where)
+
+
 def _classify_shell(
     tool_input: dict[str, Any], policy: FolderPolicy, blocklist: Any, shell: str = "bash",
     root: str = "", cwd: str = "",
@@ -370,6 +381,11 @@ def _classify_shell(
                 reason=f"command touches a protected path (pattern {pat!r})",
                 reason_code="SANDBOX_PROTECT", command=command,
             )
+
+    # 2c1. Files the policy keeps from the agent (0.1.10).
+    unread = read_deny.command_hit(command, shell, policy.read.deny_globs, root or cwd, cwd or root)
+    if unread:
+        return _read_denied(unread, "shell", command=command)
 
     # 2c2. Everyday commands the folder's template lets run (0.1.9), judged on the parsed
     # words. A test or build tool comes back with session keys: it still escalates here, and
@@ -513,6 +529,12 @@ def _classify_read(
             "deny", "read_outside", reason=f"protected path: {keys_hit}",
             reason_code=_rc, target_path=target,
         )
+    pattern = "" if tool_name == "Read" else tool_input.get("pattern" if tool_name == "Glob" else "glob")
+    unread = read_deny.search_hit(target, pattern if isinstance(pattern, str) else "",
+                                  policy.read.deny_globs, str(layout.root), base,
+                                  contents=tool_name == "Grep")
+    if unread:
+        return _read_denied(unread, "read_outside", target_path=target)
     if not target:
         # Grep/Glob without an explicit path search the folder — fine.
         return Classification("allow", "", reason="in-folder search")
