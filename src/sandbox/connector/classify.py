@@ -1535,20 +1535,23 @@ def _private_argument(args: dict[str, Any], base: str) -> bool:
             elif re.match(r"^[A-Za-z][A-Za-z0-9+.\-]+://", path):
                 continue  # A URI scheme, excluding a Windows drive like C://.
             path = keyhome.strip_device(os.path.expanduser(path))
-            # A sentence containing an absolute path isn't itself an absolute
-            # path. A real relative directory with spaces is still checked.
-            if not os.path.isabs(path):
-                head, sep, _ = path.partition("/")
-                if sep and " " in head.rstrip(". ") and not Path(base, head).is_dir():
-                    continue
-            # Resolve the value as a single path, including its literal prefix
-            # before a wildcard. No network filesystem probes.
-            for parts in keyhome._reading_comps(path, base, resolve=not keyhome.is_network_path(path)):
+            # Some clients collapse '..' before opening anything, even when
+            # the original path cannot be stat'ed. Check both link resolutions.
+            traversal = ".." in path.split("/")
+            forms = keyhome._reading_comps(path, base, resolve=not keyhome.is_network_path(path))
+            if traversal:
+                normal = os.path.normpath(path)
+                forms.extend(keyhome._reading_comps(normal, base, resolve=not keyhome.is_network_path(normal)))
+            for parts in forms:
                 for i, part in enumerate(parts[:-1]):
                     if part != ".sandbox" and not _alias_of(part, ".sandbox"):
                         continue
                     directory = _norm_component(parts[i + 1])
                     if any(_comp_match(directory, name, dot_rule=False) for name in PRIVATE_DIRS):
+                        if not traversal and not os.path.isabs(path):
+                            head, sep, _ = path.partition("/")
+                            if sep and " " in head.rstrip(". ") and not Path(base, head).is_dir():
+                                continue
                         return True
     return False
 
