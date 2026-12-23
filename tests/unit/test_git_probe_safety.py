@@ -22,7 +22,8 @@ def test_git_metadata_calls_disable_external_programs(tmp_path, probe):
         elif probe == "config":
             quiet._runs_programs(str(tmp_path))
         else:
-            with patch("sys.platform", "win32"):
+            # shutil.which cannot act as Windows on another system.
+            with patch("sys.platform", "win32"), patch("shutil.which", return_value=None):
                 install._resolve_bash(tmp_path)
     args = run.call_args.args[0]
     assert "core.fsmonitor=false" in args and args[args.index("core.fsmonitor=false") - 1] == "-c"
