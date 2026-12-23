@@ -1,4 +1,4 @@
-"""FolderLayout — every path inside a project's ``.sandbox/`` in one place.
+"""FolderLayout — the project root and its local or external data directory.
 
 Keeping all path construction here means the hook stub, the MCP server, the
 approver, and the tests never disagree about where something lives.
@@ -10,6 +10,7 @@ import stat
 from pathlib import Path
 
 FOLDER_NAME = ".sandbox"
+PRESERVING = ".haltwire-preserving"
 PRIVATE_DIRS = ("originals", "changes", "escalations", "audit", "logs", "state", "tmp")
 IGNORE_FILES = (".gitignore", ".ignore")
 
@@ -64,11 +65,12 @@ def command_cwd(root: Path, value: str) -> str:
 
 
 class FolderLayout:
-    """Resolves the ``.sandbox/`` tree for a project *root*."""
+    """Use root for project files and base for state. Explicit projects keep root/.sandbox."""
 
-    def __init__(self, root: str | os.PathLike[str]) -> None:
+    def __init__(self, root: str | os.PathLike[str], *, base: str | os.PathLike[str] | None = None) -> None:
         self.root = Path(root).resolve()
-        self.base = self.root / FOLDER_NAME
+        self.base = Path(base).absolute() if base is not None else self.root / FOLDER_NAME
+        self.external = self.base != self.root / FOLDER_NAME
 
     # --- top-level files -------------------------------------------------
     @property

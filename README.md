@@ -147,7 +147,23 @@ Then run `haltwire verify .` to check the session’s audit chain.
 
 **Design rule:** the AI judge can only *raise* scrutiny. The deterministic rules stay in charge, so a fooled model means one extra approval, never an open door.
 
+### Reviewing an existing project
+
+When `haltwire init` finds a policy without a matching trust record, it shows which settings may be looser than `solo`. Review them in a terminal and choose `keep`, `solo` or `cancel`. Piped answers cannot grant trust.
+
+A matching 0.1.x project ID and root in your key home show that haltwire ran here before. You still need to decide whether to approve the policy. Choose `keep` to retain the audit log, backups, policy history and decoys in place. Init clears saved approvals and records your decision. Choosing `solo` or reviewing a project without a matching registration sets the old data aside in `.sandbox/state/previous`. The new setup cannot restore those old backups. Cancel leaves the project unchanged.
+
+For a frozen project, review it and run `haltwire unfreeze` first. Managed and multiple-reviewer projects require separate review. Existing project hooks continue to work without the new trust record.
+
+### Backup status
+
+`status` and `watch` show the file, UTC time and reason for the last skipped backup. The next successful pre-edit backup in that project clears the warning, including when the file already has a stored copy. The skip remains in the audit log and snapshot index. If an index line is damaged, `restore` warns when a newer record might be missing. A recorded skip still prevents automatic fallback to an older copy.
+
+Automatic storage counts each stored copy once per project. The limits are 100 MiB per project and 1 GiB overall, with 500 MiB of disk space kept free. A missing originals folder counts as zero. If a project cannot be measured, haltwire reserves its full 100 MiB allowance and retries on the next new backup. Missing or invalid totals trigger a recount under the same lock used to store backups.
+
 ### What it does not stop
+
+- **Programs running as you.** Haltwire blocks agent tools from writing to the key home and blocks visible shell invocations of `haltwire init`. A program you approve runs with your account's permissions and could write a trust record itself.
 
 - **Reading a real `.env` or key file** inside the project is allowed unless you [block it](#block-files-from-being-read), so the agent and its AI provider can see it. Sending it out with a command is held.
 - **Code in your tests.** After your yes, the agent can change a test and run it again in that session.

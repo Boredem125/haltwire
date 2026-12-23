@@ -714,6 +714,7 @@ class HaltwireApp(App[None]):
         yield Static("", id="stats-strip")
         yield Static("", id="frozen-banner", classes="banner-hidden")
         yield Static("", id="tainted-banner", classes="banner-hidden")
+        yield Static("", id="backup-banner", classes="banner-hidden", markup=False)
         with Horizontal(id="main-area"):
             with Vertical(id="left-column"):
                 with Vertical(id="pending-panel"):
@@ -726,9 +727,8 @@ class HaltwireApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        from sandbox.connector.layout import FolderLayout
-
-        self._layout = FolderLayout.discover(self._watch_path)
+        from sandbox.connector.workspace import existing
+        self._layout = existing(self._watch_path)
         if self._layout is None:
             self.query_one("#header-path", Static).update(
                 f"No .sandbox/ in {os.path.abspath(self._watch_path)}"
@@ -838,6 +838,13 @@ class HaltwireApp(App[None]):
     def _refresh_banners(self) -> None:
         if self._layout is None:
             return
+
+        from sandbox.connector.recorder import backup_warning
+        skipped = backup_warning(self._layout)
+        backup = self.query_one("#backup-banner", Static)
+        backup.set_class(not skipped, "banner-hidden")
+        if skipped:
+            backup.update(f"Last backup skipped: {skipped}")
 
         frozen_b = self.query_one("#frozen-banner", Static)
         tainted_b = self.query_one("#tainted-banner", Static)

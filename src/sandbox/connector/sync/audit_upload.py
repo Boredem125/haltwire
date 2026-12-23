@@ -105,7 +105,7 @@ class AuditUploader:
 
     @property
     def _cursor_path(self) -> Path:
-        return self.layout.root / ".sandbox" / "state" / "sync" / "cursor.json"
+        return self.layout.base / "state" / "sync" / "cursor.json"
 
     def _load_cursor(self) -> dict:
         if self._cursor is not None:

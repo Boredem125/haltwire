@@ -40,6 +40,7 @@ def _consumed_dir(layout: FolderLayout):
 def find_grant(layout: FolderLayout, fp: str, now: float | None = None) -> dict[str, Any] | None:
     """The valid, unused approval for this exact call, or None."""
     from sandbox.connector.signing import distinct_approvals, reviewer_public_key, verify_record
+    from sandbox.connector.workspace import trusted_at
 
     now = time.time() if now is None else now
     used = _consumed_dir(layout)
@@ -54,7 +55,11 @@ def find_grant(layout: FolderLayout, fp: str, now: float | None = None) -> dict[
 
         if not valid_request_id(rec.get("request_id")):
             continue
-        if now - float(rec.get("decided_at", 0)) > GRANT_TTL_SECONDS:
+        # Preserve signed evidence while expiring unused grants from before
+        # the first local policy review. Automatic projects have no trust file.
+        decided = float(rec.get("decided_at", 0))
+        if now - decided > GRANT_TTL_SECONDS or (
+                not layout.external and decided < (trusted_at(layout) or 0)):
             continue
         if (used / f"{rec.get('request_id')}.used").exists():
             continue

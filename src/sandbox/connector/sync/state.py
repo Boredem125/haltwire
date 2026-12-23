@@ -44,7 +44,7 @@ def is_managed(layout) -> bool:
             pass
 
     # Check sync-dir marker
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     try:
         if (sync_dir / "managed").exists():
             return True
@@ -64,7 +64,7 @@ def is_locked(layout) -> bool:
         return False
 
     # If we have a valid bundle in sync state, not locked
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     try:
         if (sync_dir / "bundle.json").exists():
             return False
@@ -72,7 +72,7 @@ def is_locked(layout) -> bool:
         pass
 
     # If we have any bundle in policy_history, not locked
-    hist = layout.root / ".sandbox" / "policy_history"
+    hist = layout.base / "policy_history"
     try:
         if hist.is_dir():
             for child in hist.iterdir():
@@ -90,7 +90,7 @@ def pinned_root(layout) -> str | None:
     Only ``sandbox enroll --expect-fingerprint`` writes this file.
     ``sandbox sync`` never re-pins it.
     """
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     pr_file = sync_dir / "pinned_root.json"
     if not pr_file.exists():
         return None
@@ -104,7 +104,7 @@ def pinned_root(layout) -> str | None:
 def last_valid_bundle(layout) -> dict[str, Any] | None:
     """The last valid bundle, from sync state or policy_history."""
     # First check current sync state
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     bundle_file = sync_dir / "bundle.json"
     try:
         if bundle_file.exists():
@@ -113,7 +113,7 @@ def last_valid_bundle(layout) -> dict[str, Any] | None:
         pass
 
     # Fall back to policy_history
-    hist = layout.root / ".sandbox" / "policy_history"
+    hist = layout.base / "policy_history"
     try:
         if hist.is_dir():
             bundles = sorted(
@@ -168,7 +168,7 @@ def read_server_time_state(layout) -> dict | None:
     if the state is missing or corrupt.  Written by ``sync/process.py``
     on every HTTP response that carries a ``Date`` header.
     """
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     state_file = sync_dir / "server_time_state.json"
     if not state_file.exists():
         return None
@@ -193,7 +193,7 @@ def write_server_time_state(layout, server_time: float, local_time: float) -> No
     """
     import os
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     state_file = sync_dir / "server_time_state.json"
     tmp = sync_dir / "server_time_state.json.tmp"
     try:

@@ -140,9 +140,8 @@ def semantic_group() -> None:
 
 
 def _semantic_layout(path: str):
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
         raise SystemExit(1)
@@ -357,6 +356,18 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             "this folder already has a policy, and init never changes one. To switch it to the "
             f"{preset} template, add --replace-policy. Your audit log is kept; rules you added are not.")
     chosen = preset or presets.DEFAULT
+    from sandbox.connector import trust
+
+    try:
+        reviewed = trust.prepare(_Layout(path))
+        if reviewed is not None:
+            # The explicit review choice takes precedence over CLI defaults.
+            had_policy = reviewed == "keep"
+            replace_policy = False
+            if not had_policy:
+                chosen, auto_allow = "solo", False
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     try:
         result = init_folder(path, claude=claude, mcp=mcp, codex=codex, codex_hooks=codex_hooks, agy=agy, gemini=gemini, auto_allow=auto_allow, preset=chosen,
@@ -370,7 +381,6 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
         click.echo("  canaries: failed to plant (tripwire inactive)", err=True)
     for warning in result.get("warnings", []):
         click.echo(f"WARNING: {warning}", err=True)
-    click.echo(f"Sandbox connector initialized in {result['root']}")
     click.echo(f"  session:  {result['session_id']}")
     click.echo(f"  policy:   {result['policy']}")
     if versioning:
@@ -421,6 +431,11 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             click.echo(f"  reviewer: {_who} (pinned: in watch, press u and type {_who} to unfreeze)")
     except Exception as exc:  # noqa: BLE001 - init must still succeed
         click.echo(f"  reviewer: not pinned ({exc}); run `keys pin <your-name>`", err=True)
+    try:
+        trust.record(_Layout(result["root"]))
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise click.ClickException(f"Could not record trust in the key home: {exc}") from exc
+    click.echo(f"Sandbox connector initialized in {result['root']}")
     click.echo(f"  hook:     {result['stub']}")
     if result["settings"]:
         click.echo(f"  settings: {result['settings']}")
@@ -498,6 +513,16 @@ def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
     raise SystemExit(result["exit_code"])
 
 
+def _user_layout(path):
+    """Open an existing layout only. Machine setup is never run by a CLI reader."""
+    from sandbox.connector.workspace import existing
+
+    try:
+        return existing(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException("Cannot read haltwire data. Check storage and permissions.") from exc
+
+
 @click.command("status")
 @click.argument("path", default=".")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
@@ -505,11 +530,10 @@ def status_cmd(path: str, as_json: bool) -> None:
     """Show connector status and pending escalations."""
     import json as _json
 
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.policy import load_policy
     from sandbox.connector.queue import EscalationQueue
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
         raise SystemExit(1)
@@ -519,6 +543,8 @@ def status_cmd(path: str, as_json: bool) -> None:
     pending = queue.list_pending()
     from sandbox.connector.audit import audit_error
     failure = audit_error(layout.audit_dir)
+    from sandbox.connector.recorder import backup_warning
+    skipped = backup_warning(layout)
 
     from sandbox.connector.policy_versions import version_info
     from sandbox.connector.sync.state import is_managed, is_locked
@@ -541,7 +567,15 @@ def status_cmd(path: str, as_json: bool) -> None:
 
     from sandbox.connector.install import runtime_exclude_warnings, tracked_runtime_warnings
 
-    git_warnings = runtime_exclude_warnings(layout) + tracked_runtime_warnings(layout)
+    from sandbox.connector.workspace import trusted_at
+    from datetime import datetime, timezone
+
+    try:
+        timestamp = None if layout.external else trusted_at(layout)
+        trusted_date = datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        trusted_date = None
+    git_warnings = [] if layout.external else runtime_exclude_warnings(layout) + tracked_runtime_warnings(layout)
     # Canary state
     _canary_file = layout.state_dir / "canaries.json"
     canaries_active = _canary_file.is_file()
@@ -580,6 +614,8 @@ def status_cmd(path: str, as_json: bool) -> None:
             "frozen_reason": quarantine_reason,
             "frozen_kind": quarantine_kind if quarantined else "",
             "audit_error": failure,
+            "backup_skipped": skipped,
+            "trusted_at": trusted_date,
             "git_warnings": git_warnings,
             "canaries": {"active": canaries_active, "count": canary_count, "warnings": canary_warnings},
         }
@@ -593,6 +629,10 @@ def status_cmd(path: str, as_json: bool) -> None:
         return
 
     click.echo(f"Root:     {layout.root}")
+    if trusted_date:
+        click.echo(f"Trusted:  {trusted_date}")
+    if skipped:
+        click.echo(f"Last backup skipped: {skipped}")
     if failure:
         click.echo(f"AUDIT ERROR: {failure}. Records may be missing. Run haltwire verify.")
     click.echo(f"Policy:   {_describe_version(version)}")
@@ -731,7 +771,7 @@ def _load_decision_state_safe(layout) -> dict:
     dropped before display code touches it.
     """
     from sandbox.connector.sync.decision_state import DecisionState
-    logs_dir = layout.root / ".sandbox" / "logs"
+    logs_dir = layout.logs_dir
     try:
         ds = DecisionState(logs_dir)
     except Exception:  # noqa: BLE001 -- never crash the CLI
@@ -996,10 +1036,9 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
     import asyncio
 
     from sandbox.connector.approval import approve, default_reviewer
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.queue import EscalationQueue
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1064,10 +1103,9 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
 def deny_cmd(request_id: str, path: str, reason: str) -> None:
     """Deny a pending escalation."""
     from sandbox.connector.broker import FolderBroker
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.queue import EscalationQueue
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1129,10 +1167,9 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
     import time
 
     from sandbox.connector.broker import FolderBroker
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.queue import EscalationQueue
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found. Run `sandbox init` first.")
         raise SystemExit(1)
@@ -1143,7 +1180,7 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
 
     reviewer = reviewer or default_reviewer()
     queue = EscalationQueue(layout)
-    broker = FolderBroker()
+    broker = FolderBroker(layout=layout)
     seen_awaiting: set[str] = set()
     click.echo(f"Watching {layout.root} for escalations as {reviewer} (Ctrl-C to stop)...")
 
@@ -1213,9 +1250,14 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
             click.echo("  skipped (left pending)")
 
     from sandbox.connector.audit import audit_error
-    last_failure = ""
+    from sandbox.connector.recorder import backup_warning
+    last_failure = last_skip = ""
     try:
         while True:
+            skipped = backup_warning(layout)
+            if skipped and skipped != last_skip:
+                click.echo(f"Last backup skipped: {skipped}")
+            last_skip = skipped
             failure = audit_error(layout.audit_dir)
             if failure and failure != last_failure:
                 click.echo(f"AUDIT ERROR: {failure}. Records may be missing. Run haltwire verify.")
@@ -1239,9 +1281,8 @@ def changes_cmd(path: str, as_json: bool) -> None:
     """List modified and deleted files in the sandbox."""
     import json as _json
 
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1285,8 +1326,8 @@ def changes_cmd(path: str, as_json: bool) -> None:
                            f"  ({action.replace('Action  : ', '')})")
             except OSError:
                 click.echo(f"  {p.name}")
-        click.echo(f"\n  Open any file above to see the diff + old-version pointer,")
-        click.echo(f"  or run `sandbox restore <file>` to revert.")
+        click.echo("\n  Open a journal entry to check its backup status.")
+        click.echo("  Follow the restore instructions only where an old copy was saved.")
     elif changes:
         for rec in changes:
             click.echo(f"  [{rec.get('verdict','?')}] {rec.get('rel_path','?')} "
@@ -1304,41 +1345,34 @@ def restore_cmd(rel_path: str, path: str, sha: str, dry_run: bool) -> None:
     """Restore a file from the originals store."""
     from pathlib import Path
 
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
 
     # Find the original
     abs_path = (Path(layout.root) / rel_path).resolve()
-    if not str(abs_path).startswith(str(Path(layout.root).resolve())):
+    if not abs_path.is_relative_to(layout.root):
         click.echo(f"Path {rel_path} is outside the root.")
         raise SystemExit(1)
 
     # Search originals index for this file
     target_sha = sha
-    index_file = layout.originals_dir / "index.jsonl"
-    if not target_sha and index_file.exists():
-        try:
-            import json
-
-            with open(index_file, encoding="utf-8") as f:
-                for line in reversed(list(f)):
-                    if line.strip():
-                        try:
-                            rec = json.loads(line)
-                            if rec.get("rel_path") == rel_path and rec.get("verdict") != "deleted":
-                                target_sha = rec.get("sha256", "")
-                                if target_sha:
-                                    break
-                        except json.JSONDecodeError:
-                            pass
-        except OSError:
-            pass
-
+    from sandbox.connector.recorder import last_snapshot
+    import re
     if not target_sha:
+        try:
+            rec = last_snapshot(layout, rel_path)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException("Cannot read the snapshot index.") from exc
+        if warning := rec.get("index_warning"):
+            click.echo(f"Warning: {warning}", err=True)
+        if rec.get("backup_skipped"):
+            raise click.ClickException(f"Backup skipped: {rec['backup_skipped']}")
+        target_sha = rec.get("sha256") if rec.get("original_hash") else None
+
+    if not target_sha or not re.fullmatch("[0-9a-f]{64}", target_sha):
         click.echo(f"No snapshot found for {rel_path}")
         raise SystemExit(1)
 
@@ -1372,9 +1406,8 @@ def verify_cmd(path: str, only: str, expect: tuple[str, ...], as_json: bool) -> 
     import json
 
     from sandbox.connector.audit import session_ids, verify_records_bytes
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1425,9 +1458,8 @@ def seal_cmd(path: str) -> None:
     """Seal the current session's audit log."""
     import json
 
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1465,9 +1497,8 @@ def seal_cmd(path: str) -> None:
 @click.option("-n", "--lines", default=40, help="How many recent lines to show.")
 def logs_cmd(path: str, lines: int) -> None:
     """Show the human-readable activity log (every escalation + decision)."""
-    from sandbox.connector.layout import FolderLayout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1498,10 +1529,9 @@ def explain_cmd(request_id: str, path: str, as_json: bool) -> None:
     """Explain a decision: identity, risk factors, verdict, approver, outcome."""
     import json as _json
 
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.queue import EscalationQueue
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -1634,12 +1664,11 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
     import json as _json
 
     from sandbox.connector.audit import FolderAudit
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.signing import sign_record
 
     # Positional argument takes precedence over --path option
     effective_path = path if path is not None else opt_path
-    layout = FolderLayout.discover(effective_path)
+    layout = _user_layout(effective_path)
     if layout is None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
         raise SystemExit(1)
@@ -1734,10 +1763,9 @@ def policy_group() -> None:
 
 
 def _load_layout_policy(path: str):
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.policy import load_policy
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found. Run `sandbox init` first.")
         raise SystemExit(1)
@@ -1807,10 +1835,9 @@ def policy_set_trigger(trigger: str, verdict: str, path: str) -> None:
 @click.argument("path", default=".")
 def policy_forget(path: str) -> None:
     """Clear all remembered (session-scoped) decisions for every agent session."""
-    from sandbox.connector.layout import FolderLayout
     from sandbox.connector.memory import DecisionMemory
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)

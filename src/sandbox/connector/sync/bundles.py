@@ -560,12 +560,12 @@ def verify_and_apply(
     )
 
     # 12. Store via policy_versions.store() and the signed log
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     sync_dir.mkdir(parents=True, exist_ok=True)
 
     # Store the full envelope as bundle.json
     import os
-    tmp_dir = layout.root / ".sandbox" / "tmp"
+    tmp_dir = layout.base / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     bundle_data = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode()
     bundle_file = sync_dir / "bundle.json"
@@ -574,7 +574,7 @@ def verify_and_apply(
     os.replace(tmp_file, bundle_file)
 
     # Also store in policy_history for durability
-    hist_dir = layout.root / ".sandbox" / "policy_history"
+    hist_dir = layout.base / "policy_history"
     hist_dir.mkdir(parents=True, exist_ok=True)
     hist_file = hist_dir / f"bundle_{bundle_seq:08d}.json"
     hist_file.write_bytes(bundle_data)

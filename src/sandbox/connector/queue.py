@@ -245,7 +245,7 @@ class EscalationQueue:
 
                 session_id = ""
                 try:
-                    session_file = self._layout.root / ".sandbox" / "session.json"
+                    session_file = self._layout.base / "session.json"
                     session_id = json.loads(
                         session_file.read_text(encoding="utf-8")
                     ).get("session_id", "")

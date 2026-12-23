@@ -95,13 +95,13 @@ def plan(layout: FolderLayout, audit_policy: Any, now: float | None = None) -> l
 
 def _is_managed(layout: FolderLayout) -> bool:
     """Return True if the workspace is in managed mode."""
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     return (sync_dir / "managed").exists()
 
 
 def _load_cursor(layout: FolderLayout) -> dict:
     """Load the upload cursor dict, or empty dict on any error."""
-    cursor_file = layout.root / ".sandbox" / "state" / "sync" / "cursor.json"
+    cursor_file = layout.base / "state" / "sync" / "cursor.json"
     if not cursor_file.exists():
         return {}
     try:

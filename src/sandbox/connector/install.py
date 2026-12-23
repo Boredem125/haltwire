@@ -250,7 +250,7 @@ def _is_valid_shell(path: str, root: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _resolve_bash(root: Path) -> str | None:
+def _resolve_bash(root: Path, *, probe_git: bool = True) -> str | None:
     """Resolve the bash binary path (ADR 0010 s9 9.4).
 
     Windows lookup order:
@@ -285,7 +285,7 @@ def _resolve_bash(root: Path) -> str | None:
         except Exception:
             pass
         try:
-            ep = subprocess.run(
+            ep = "" if not probe_git else subprocess.run(
                 git_probe(str(root), "--exec-path"), capture_output=True, text=True, timeout=5,
             ).stdout.strip()
             if ep:
@@ -485,6 +485,16 @@ def init(
     CLI always passes one; without it the plain defaults are written.
     """
     layout = FolderLayout(root)
+    from sandbox.connector import keyhome
+    from sandbox.connector.workspace import WorkspaceError, storage
+
+    try:
+        # Low-level adapters can initialize without a signer. The CLI and
+        # automatic setup always require a usable key home before any write.
+        if keyhome.key_home_root() is not None:
+            storage(layout.root)
+    except (WorkspaceError, OSError) as exc:
+        raise InstallLayoutError(str(exc)) from exc
     _refuse_in_root(layout.root)
     # Check every requested merge before changing the first configuration.
     if claude:

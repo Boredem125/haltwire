@@ -83,7 +83,7 @@ def apply_registry_chain(
     if fp is None:
         return "refused:not_enrolled"
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     reg_file = sync_dir / "registry.json"
 
     # ------------------------------------------------------------------

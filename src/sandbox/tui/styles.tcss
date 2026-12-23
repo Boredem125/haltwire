@@ -88,7 +88,7 @@ Screen {
     padding: 0 1;
 }
 
-#tainted-banner {
+#tainted-banner, #backup-banner {
     height: auto;
     max-height: 2;
     min-height: 1;

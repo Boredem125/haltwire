@@ -73,19 +73,46 @@ def _snapshot_write_targets(
         snapshots.append(snapshot)
         # Log to timeline
         _log_snapshot(layout, snapshot)
+        if reason := snapshot.get("backup_skipped"):
+            session = _read_session(layout)
+            event = {"event": "backup_skipped", "tool": tool_name,
+                     "target": str(target_path), "reason": reason}
+            if not _audit_strict(layout, session.get("session_id", ""), event):
+                raise OSError("cannot record skipped backup")
 
     return snapshots
 
 
 def _log_snapshot(layout: FolderLayout, snapshot: dict[str, Any]) -> None:
     """Append snapshot to the timeline index.jsonl."""
+    from sandbox.connector.workspace import exclusive
+
     try:
         index_file = layout.originals_dir / "index.jsonl"
         index_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(index_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(snapshot) + "\n")
+
+        # Serialize tail repair, append and the last pre-edit status together.
+        with exclusive(index_file.with_suffix(".lock")):
+            with index_file.open("a+b") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        f.write(b"\n")
+                f.write((json.dumps(snapshot) + "\n").encode("utf-8"))
+            status = layout.state_dir / "backup_skipped.txt"
+            if reason := snapshot.get("backup_skipped"):
+                import uuid
+                tmp = layout.tmp_dir / (uuid.uuid4().hex + ".tmp")
+                name = Path(snapshot["abs_path"]).relative_to(layout.root).as_posix()
+                tmp.write_text(f"{snapshot['timestamp']} {json.dumps(name, ensure_ascii=False)} - {reason}",
+                               encoding="utf-8")
+                os.replace(tmp, status)
+            elif snapshot.get("original_hash"):
+                status.unlink(missing_ok=True)
     except OSError:
-        pass
+        if layout.external:
+            raise  # An absent skip record could offer a stale restore.
 
 
 # ---------------------------------------------------------------------------
@@ -243,11 +270,17 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     from sandbox.connector.policy_versions import enforced_policy
     from sandbox.connector.risk import assess
 
+    if layout.external:
+        from sandbox.connector.workspace import validate_external
+        try:
+            validate_external(layout)
+        except (OSError, RuntimeError, ValueError):
+            return _pre_output("deny", "Cannot validate haltwire data for this project.")
     try:
         layout.ensure_private_ignores()
     except OSError:
         return _pre_output("deny", "SANDBOX_PROTECT: cannot protect private runtime folders")
-    if not (layout.state_dir / "git-excludes-v1").is_file():
+    if not layout.external and not (layout.state_dir / "git-excludes-v1").is_file():
         from sandbox.connector.install import ensure_runtime_excludes
 
         sid = payload.get("session_id") if isinstance(payload, dict) else None
@@ -514,7 +547,10 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
 
     # M3: Pre-snapshot write targets before deciding (to preserve originals).
     if tool_name in _WRITE_TOOLS:
-        _snapshot_write_targets(payload, layout)
+        try:
+            _snapshot_write_targets(payload, layout)
+        except OSError:
+            return _pre_output("deny", "AUDIT_UNAVAILABLE: cannot record backup status")
 
     result = classify(
         tool_name, tool_input, policy, layout, cwd=cwd, blocklist=_blocklist(),
@@ -1947,10 +1983,14 @@ def _quiet_note(policy: FolderPolicy) -> str:
 
 def session_start_context(layout: FolderLayout, session_id: str | None = None) -> str:
     """The paragraph injected at session start telling the agent about the sandbox."""
+    if layout.external:
+        from sandbox.connector.workspace import validate_external
+        validate_external(layout)
     layout.ensure_private_ignores()
     from sandbox.connector.install import ensure_runtime_excludes
 
-    ensure_runtime_excludes(layout, session_id=session_id)
+    if not layout.external:
+        ensure_runtime_excludes(layout, session_id=session_id)
     policy = load_policy(layout.policy_file)
     t = policy.triggers
     return (
@@ -1993,6 +2033,9 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
 
+    if layout.external:
+        from sandbox.connector.workspace import validate_external
+        validate_external(layout)
     layout.ensure_private_ignores()
     # A failed call sends its output as `error`. Give it the shape of a normal
     # response, so the same canary scan and change detection cover it.
@@ -2244,24 +2287,12 @@ def _scan_untrusted_output(payload: dict[str, Any], layout: FolderLayout) -> dic
 
 def _read_last_original(layout: FolderLayout, rel_path: str) -> tuple[str | None, str]:
     """Old content + sha for *rel_path*, from the pre-edit snapshot blob."""
-    index_file = layout.originals_dir / "index.jsonl"
-    if not index_file.exists():
-        return None, ""
-    last = None
+    from sandbox.connector.recorder import last_snapshot
     try:
-        with open(index_file, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    e = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if e.get("rel_path") == rel_path and e.get("original_hash") and e.get("sha256"):
-                    last = e
-    except OSError:
+        last = last_snapshot(layout, rel_path)
+    except (OSError, ValueError):
         return None, ""
-    if not last:
+    if last.get("index_warning") or not last.get("original_hash") or not last.get("sha256"):
         return None, ""
     sha = last["sha256"]
     blob = layout.originals_dir / sha[:2] / sha[2:]
@@ -2296,10 +2327,13 @@ def _write_change_entry(
             rel_disp = Path(rel).name or "file"
         rel_disp = rel_disp.replace("\\", "/")
 
+        from sandbox.connector.recorder import last_snapshot
+        latest = last_snapshot(layout, rel)
+        skipped = latest.get("backup_skipped") or latest.get("index_warning")
         # New content (empty if deleted).
         new_text = ""
         abs_path = final.get("abs_path")
-        if verdict != "deleted" and abs_path:
+        if verdict != "deleted" and abs_path and not skipped and final.get("sha256"):
             try:
                 new_text = Path(abs_path).read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -2313,17 +2347,21 @@ def _write_change_entry(
             fromfile=f"OLD/{rel_disp}", tofile=f"NEW/{rel_disp}", lineterm="",
         ))
         # Nothing actually changed → don't create noise.
-        if not diff and verdict != "deleted":
+        if not diff and verdict != "deleted" and not skipped:
             return
 
         from sandbox.connector.identity import from_payload
 
         ident = from_payload(payload, layout)
         new_sha = final.get("sha256", "")
+        originals = layout.originals_dir if layout.external else layout.originals_dir.relative_to(layout.root)
         old_ptr = (
-            f".sandbox/originals/{old_sha[:2]}/{old_sha[2:]}" if old_sha else "(new file — no prior version)"
+            (originals / old_sha[:2] / old_sha[2:]).as_posix() if old_sha else "(no prior version)"
         )
 
+        if skipped:
+            old_ptr = f"Backup skipped: {skipped}"
+            diff = "(diff unavailable)"
         layout.changes_dir.mkdir(parents=True, exist_ok=True)
         seq = len(list(layout.changes_dir.glob("*.txt"))) + 1
         flat = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in rel_disp) or "file"
@@ -2338,7 +2376,7 @@ def _write_change_entry(
             f"Old sha : {old_sha or '(new file)'}\n"
             f"New sha : {new_sha or '(deleted)'}\n"
             f"Old copy: {old_ptr}\n"
-            f"Restore : sandbox restore \"{rel_disp}\"\n"
+            + (f"Restore : sandbox restore \"{rel_disp}\"\n" if old_text is not None else "")
             + "-" * 68 + "\n"
             + (diff if diff else "(file deleted — see old copy above for the full prior version)")
             + "\n"

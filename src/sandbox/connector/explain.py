@@ -281,7 +281,11 @@ def spawn_explanation(
 def _log_error(layout_root: str, msg: str) -> None:
     """Best-effort log to .sandbox/logs/explain.log."""
     try:
-        log_dir = Path(layout_root) / ".sandbox" / "logs"
+        from sandbox.connector.workspace import existing
+        layout = existing(layout_root)
+        if layout is None:
+            return
+        log_dir = layout.logs_dir
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_dir / "explain.log", "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
@@ -311,8 +315,10 @@ def main() -> None:
     except Exception:  # noqa: BLE001
         pass
 
-    from sandbox.connector.layout import FolderLayout
-    layout = FolderLayout(req["root"])
+    from sandbox.connector.workspace import existing
+    layout = existing(req["root"])
+    if layout is None:
+        return
 
     # Load canaries if available
     canaries = None

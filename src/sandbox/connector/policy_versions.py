@@ -447,13 +447,13 @@ def _deny_all_folder() -> dict[str, Any]:
 
 def _bundle_was_expected(layout: FolderLayout) -> bool:
     """True if a bundle was previously applied (history or bundle.json present)."""
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     try:
         if (sync_dir / "bundle.json").exists():
             return True
     except OSError:
         pass
-    hist = layout.root / ".sandbox" / "policy_history"
+    hist = layout.base / "policy_history"
     try:
         if hist.is_dir():
             for f in hist.iterdir():
@@ -477,8 +477,8 @@ def _verified_bundle_payload(layout: FolderLayout) -> dict[str, Any] | None:
     """
     import hashlib as _hl
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
-    hist_dir = layout.root / ".sandbox" / "policy_history"
+    sync_dir = layout.base / "state" / "sync"
+    hist_dir = layout.base / "policy_history"
 
     # Find the latest bundle envelope from policy_history (immutable copy).
     # Fall back to bundle.json in sync dir if history is empty.

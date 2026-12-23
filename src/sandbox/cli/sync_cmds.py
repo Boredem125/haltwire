@@ -210,7 +210,7 @@ def _load_device_key(lay) -> bytes:
 
 def _read_enrollment(lay):
     """Read enrollment.json and return (server_url, device_id, token)."""
-    sync_dir = lay.root / ".sandbox" / "state" / "sync"
+    sync_dir = lay.base / "state" / "sync"
     enroll_file = sync_dir / "enrollment.json"
     if not enroll_file.exists():
         return None
@@ -223,7 +223,7 @@ def _read_enrollment(lay):
 
 def _get_token(lay, server: str) -> str | None:
     """Get a device bearer token for the sync API (upload/decisions)."""
-    sync_dir = lay.root / ".sandbox" / "state" / "sync"
+    sync_dir = lay.base / "state" / "sync"
     device_id = ""
     did_file = sync_dir / "device_id"
     if did_file.exists():

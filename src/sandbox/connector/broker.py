@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.broker.privilege_broker import PrivilegeBroker
-from sandbox.connector.layout import command_cwd
+from sandbox.connector.layout import FolderLayout, command_cwd
 
 # Provenance fields carried from the claimed request into the done-record so the
 # signature covers who/what/why, not just the outcome.
@@ -37,10 +37,10 @@ def _provenance(record: dict[str, Any]) -> dict[str, Any]:
     return {k: record[k] for k in _PROVENANCE_FIELDS if k in record}
 
 
-def _read_session(root: str) -> dict[str, Any]:
+def _read_session(root: str, layout: FolderLayout | None = None) -> dict[str, Any]:
     """Read session.json from the workspace."""
     try:
-        sf = Path(root) / ".sandbox" / "session.json"
+        sf = (layout or FolderLayout(root)).session_file
         return json.loads(sf.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
@@ -91,8 +91,10 @@ def _refusal_record(
 
 
 class FolderBroker:
-    def __init__(self, exec_timeout: int = 120, *, project_root: Path | None = None) -> None:
-        self._project_root = project_root
+    def __init__(self, exec_timeout: int = 120, *, project_root: Path | None = None,
+                 layout: FolderLayout | None = None) -> None:
+        self._layout = layout
+        self._project_root = layout.root if layout else project_root
         self._exec_timeout = exec_timeout
 
     async def execute(
@@ -134,13 +136,12 @@ class FolderBroker:
         except (OSError, ValueError, RuntimeError, TypeError):
             if self._project_root is not None:
                 from sandbox.connector.hook_eval import audit_cwd_refusal
-                from sandbox.connector.layout import FolderLayout
-                audit_cwd_refusal(FolderLayout(self._project_root), tool_name, command, exec_cwd)
+                audit_cwd_refusal(self._layout or FolderLayout(self._project_root), tool_name, command, exec_cwd)
             return _refusal_record(record, reviewer_id, "INVALID_CWD",
                                    "Command folder changed or is outside the project")
 
         # Read session for shell paths
-        session = _read_session(root)
+        session = _read_session(root, self._layout)
 
         # T12c: resolve the shell binary (ADR 0010 s9 9.4)
         from sandbox.connector.script_pin import (

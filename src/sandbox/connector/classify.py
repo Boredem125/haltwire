@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from sandbox.connector.layout import PRIVATE_DIRS, FolderLayout
+from sandbox.connector.layout import PRESERVING, PRIVATE_DIRS, FolderLayout
 from sandbox.connector import keyhome, read_deny, runners, shellwords
 from sandbox.connector.policy import _PROTECT_SHELL_PATTERNS, FolderPolicy
 from sandbox.fs.containment import is_contained
@@ -49,7 +49,8 @@ SANDBOX_MCP_PREFIX = "mcp__sandbox__"
 # Path component sequences, matched against shell words after quote removal,
 # glob matching and case folding, so `.sand*`, `.sand''box` and `.SANDBOX` all
 # hit `.sandbox`. They are never matched by regex on the command string.
-_PROTECTED_SEQS: tuple[tuple[str, ...], ...] = ((".sandbox",), (".git", "hooks"))
+_SETUP_SEQS = ((".sandbox",), (PRESERVING,))
+_PROTECTED_SEQS = _SETUP_SEQS + ((".git", "hooks"),)
 # Paths the agent may read but not write: `git status` runs core.fsmonitor from .git/config,
 # and hooks, attributes, refs and objects steer git too.
 _WRITE_ONLY_SEQS: tuple[tuple[str, ...], ...] = ((".git",),)  # all of .git/**: reads stay allowed
@@ -62,7 +63,7 @@ _KEY_SEQS: tuple[tuple[str, ...], ...] = (
     (".sandbox", "state", "explanations"),
 )
 # A snapshot, diff, command or prompt stays private even without read.deny_globs.
-_PRIVATE_READ_SEQS = _KEY_SEQS + tuple(
+_PRIVATE_READ_SEQS = _KEY_SEQS + ((PRESERVING,),) + tuple(
     (".sandbox", name) for name in PRIVATE_DIRS
 )
 # Agent configuration: writing these could add an MCP server, rename one to
@@ -82,7 +83,7 @@ _AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
      "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt",
-     "uninstall", "--preset", "--replace-policy", "--codex-machine"}
+     "init", "uninstall", "--preset", "--replace-policy", "--codex-machine"}
 )
 # `2>&1`, `>/dev/null`: redirects that do not write to a file.
 _BENIGN_REDIRECT_RE = re.compile(
@@ -1082,10 +1083,12 @@ def _may_name_protected(w: shellwords.Word) -> bool:
         return False
     letters = set(w.raw.casefold().translate(_PATH_FOLD))
     return (_SANDBOX_LETTERS <= letters or _GIT_HOOKS_LETTERS <= letters
+            or _PRESERVING_LETTERS <= letters
             or any(s <= letters for s in _HOOK_CONFIG_LETTERS))
 
 
 _SANDBOX_LETTERS = frozenset("sandbo")
+_PRESERVING_LETTERS = frozenset(PRESERVING)
 _GIT_HOOKS_LETTERS = frozenset("git")  # .git/hooks, .git/config
 # Hook config prefilter letters: .claude, .agents, .gemini, .mcp.json
 _HOOK_CONFIG_LETTERS = (
@@ -1264,7 +1267,7 @@ def _is_sandbox_cli(words: list[str], j: int) -> bool:
         for ext in (".exe", ".cmd", ".bat", ".ps1"):
             if base.endswith(ext):
                 base = base[: -len(ext)]
-        if base in _CLI_NAMES:
+        if base in _CLI_NAMES or base.startswith("haltwire@"):
             return True
         if base.endswith(".py") and any(n in comps[:-1] for n in _CLI_NAMES):
             return True  # python src/sandbox/cli/main.py
@@ -1567,6 +1570,8 @@ def _private_argument(args: dict[str, Any], base: str) -> bool:
             elif re.match(r"^[A-Za-z][A-Za-z0-9+.\-]+://", path):
                 continue  # A URI scheme, excluding a Windows drive like C://.
             path = keyhome.strip_device(os.path.expanduser(path))
+            if keyhome.touches(path, base, resolve=not keyhome.is_network_path(path)):
+                return True
             # Some clients collapse '..' before opening anything, even when
             # the original path cannot be stat'ed. Check both link resolutions.
             traversal = ".." in path.split("/")
@@ -1575,6 +1580,8 @@ def _private_argument(args: dict[str, Any], base: str) -> bool:
                 normal = os.path.normpath(path)
                 forms.extend(keyhome._reading_comps(normal, base, resolve=not keyhome.is_network_path(normal)))
             for parts in forms:
+                if _seq_hit(parts, ((PRESERVING,),)) and (traversal or not _missing_sentence(path, base)):
+                    return True
                 for i, part in enumerate(parts[:-1]):
                     if part != ".sandbox" and not _alias_of(part, ".sandbox"):
                         continue
@@ -1650,6 +1657,6 @@ def _reads_keys(
                     return ".sandbox (cannot resolve pattern)"
                 comps_list.append(_raw_components(str(resolved)))
     for comps in comps_list:
-        if _seq_hit(comps, ((".sandbox",),)):
-            return ".sandbox"
+        if seq := _seq_hit(comps, _SETUP_SEQS):
+            return seq[0]
     return ""

@@ -595,7 +595,7 @@ def build_pack(layout: FolderLayout, since: float | None = None, until: float | 
 
     # T12b R2: include the pinned registry chain and root for offline
     # re-verification of remote approval envelopes.
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     _reg_file = sync_dir / "registry.json"
     _pr_file = sync_dir / "pinned_root.json"
     if _reg_file.is_file():

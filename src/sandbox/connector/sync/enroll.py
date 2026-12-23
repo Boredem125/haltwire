@@ -302,7 +302,7 @@ def unenroll(layout, decision_path: str | None) -> None:
         )
 
     # Check device_id matches current device (F1: re-enroll gives new id)
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     device_id_file = sync_dir / "device_id"
     if device_id_file.exists():
         current_device_id = device_id_file.read_text(encoding="utf-8").strip()
@@ -456,7 +456,7 @@ def _persist_enrollment(
             f"cwd {layout.root.resolve()}; enroll from the correct directory"
         )
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     sync_dir.mkdir(parents=True, exist_ok=True)
 
     temp_files: list[Path] = []

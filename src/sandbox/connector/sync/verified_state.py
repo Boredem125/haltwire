@@ -37,7 +37,7 @@ def load_verified_state(layout) -> VerifiedState | None:
     from sandbox.connector.policy_versions import _verified_bundle_payload
     from sandbox.connector.sync.state import pinned_root
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
 
     # 1. Pinned root
     fp = pinned_root(layout)
@@ -245,13 +245,13 @@ class BootstrapState(NamedTuple):
 def _any_bundle_file(layout) -> bool:
     """True if ``bundle.json`` exists at all (even unparseable) or any
     ``policy_history/bundle_*.json`` exists."""
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     try:
         if (sync_dir / "bundle.json").exists():
             return True
     except OSError:
         return True  # cannot tell: fail closed
-    hist = layout.root / ".sandbox" / "policy_history"
+    hist = layout.base / "policy_history"
     try:
         if hist.is_dir():
             for child in hist.iterdir():
@@ -294,7 +294,7 @@ def load_bootstrap_state(layout) -> BootstrapState:
     )
     from sandbox.protocol.registry import verify_chain
 
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
 
     # 1. Managed marker
     if not is_managed(layout):

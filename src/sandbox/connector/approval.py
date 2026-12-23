@@ -112,8 +112,9 @@ def _valid_for(approval: dict[str, Any], record: dict[str, Any], layout: FolderL
             from pathlib import Path
 
             root_path = Path(root)
-            if root_path.is_dir() and (root_path / ".sandbox").is_dir():
-                effective_layout = FolderLayout(root_path)
+            if root_path.is_dir():
+                from sandbox.connector.workspace import existing
+                effective_layout = existing(root_path)
     if effective_layout is not None:
         from sandbox.connector import keyhome
 
@@ -146,6 +147,13 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     makes it dual control. The outcome then carries an "oversight" entry.
     """
     from sandbox.connector.broker import FolderBroker
+
+    if layout.external:
+        from sandbox.connector.workspace import validate_external
+        try:
+            validate_external(layout)
+        except (OSError, RuntimeError, ValueError):
+            return {"status": "refused", "reason": "Cannot validate haltwire data for this project."}
     from sandbox.connector.oversight import check_approval
     from sandbox.connector.keyhome import KeyHomeError, NotEnrolledError
     from sandbox.connector.signing import _pin_and_audit, ensure_signing_key, sign_approval
@@ -216,7 +224,7 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
             queue._activity(f"APPROVED 1/2  {request_id}  by {reviewer_id}  (dual control: needs a second reviewer)")
             return {"status": "awaiting_second", "approvals": len(approvals), **extra}
 
-    result = await FolderBroker(project_root=layout.root).execute(rec, reviewer_id, reason)
+    result = await FolderBroker(layout=layout).execute(rec, reviewer_id, reason)
     result.setdefault("approved_at", approved_at)
     if approvals:
         result["approvals"] = approvals
@@ -291,7 +299,7 @@ def _load_seen_nonces(layout: FolderLayout) -> tuple[dict[str, dict[str, Any]], 
     refuse all approvals (fail closed).
     A missing file is normal on first use and returns ``({}, False)``.
     """
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     nonce_file = sync_dir / "seen_nonces.json"
     if not nonce_file.exists():
         return {}, False
@@ -332,7 +340,7 @@ def _save_seen_nonces(
         na = v.get("not_after", 0)
         if isinstance(na, (int, float)) and now <= na + _NOT_AFTER_GRACE_S:
             pruned[k] = v
-    sync_dir = layout.root / ".sandbox" / "state" / "sync"
+    sync_dir = layout.base / "state" / "sync"
     nonce_file = sync_dir / "seen_nonces.json"
     tmp = sync_dir / "seen_nonces.json.tmp"
     try:
@@ -697,6 +705,13 @@ async def apply_external(
     """
     from sandbox.connector.broker import FolderBroker
 
+    if layout.external:
+        from sandbox.connector.workspace import validate_external
+        try:
+            validate_external(layout)
+        except (OSError, RuntimeError, ValueError):
+            return {"status": "refused", "reason": "Cannot validate haltwire data for this project."}
+
     effective_clock = clock or time.time
 
     # H3: validate request_id before any file access
@@ -738,7 +753,7 @@ async def apply_external(
     # Check .sandbox/pending/ first (where the hook writes), then escalations/pending/
     pending_file = None
     for candidate in [
-        layout.root / ".sandbox" / "pending" / f"{request_id}.json",
+        layout.base / "pending" / f"{request_id}.json",
         layout.pending_dir / f"{request_id}.json",
     ]:
         if candidate.exists():
@@ -883,7 +898,7 @@ async def apply_external(
         claimed = queue.claim(request_id, valid_denies[0]["user_id"])
         if claimed is None:
             # Try old pending dir
-            old_src = layout.root / ".sandbox" / "pending" / f"{request_id}.json"
+            old_src = layout.base / "pending" / f"{request_id}.json"
             if old_src.exists() and not old_src.is_symlink():
                 try:
                     claimed_dir = layout.claimed_dir
@@ -991,7 +1006,7 @@ async def apply_external(
     claimed_rec = queue.claim(request_id, connector_reviewer_id)
     if claimed_rec is None:
         # Try claiming from old pending dir
-        old_src = layout.root / ".sandbox" / "pending" / f"{request_id}.json"
+        old_src = layout.base / "pending" / f"{request_id}.json"
         if old_src.exists() and not old_src.is_symlink():
             try:
                 claimed_dir = layout.claimed_dir
@@ -1015,7 +1030,7 @@ async def apply_external(
 
     # Execute via the broker (C8: uses the record's cwd and root)
     reviewer_id = approvers_list[0]["user_id"]
-    result = await FolderBroker(project_root=layout.root).execute(claimed_rec, reviewer_id, "")
+    result = await FolderBroker(layout=layout).execute(claimed_rec, reviewer_id, "")
     result.setdefault("approved_at", time.time())
     result["remote_approvals"] = [d["envelope"] for d in approvers_list]
     result["approved_by"] = [

@@ -59,7 +59,7 @@ def escalation_upload_body(
         if layout is not None:
             try:
                 from sandbox.connector.audit import FolderAudit
-                audit_dir = layout.root / ".sandbox" / "audit"
+                audit_dir = layout.base / "audit"
                 fa = FolderAudit(audit_dir)
                 fa.append({
                     "event": "upload_rejected",
@@ -79,7 +79,7 @@ def escalation_upload_body(
         if layout is not None:
             try:
                 from sandbox.connector.audit import FolderAudit
-                audit_dir = layout.root / ".sandbox" / "audit"
+                audit_dir = layout.base / "audit"
                 fa = FolderAudit(audit_dir)
                 fa.append({
                     "event": "upload_rejected",
@@ -667,7 +667,7 @@ def _load_decision_state(sync: SyncProcess):
     from sandbox.connector.sync.decision_state import DecisionState, NullDecisionState
     if sync.layout is None:
         return NullDecisionState()
-    logs_dir = sync.layout.root / ".sandbox" / "logs"
+    logs_dir = sync.layout.base / "logs"
     return DecisionState(logs_dir)
 
 
@@ -1612,7 +1612,7 @@ def _fetch_bundle(sync: SyncProcess) -> None:
         # First bundle applied: ratchet the high-water mark now (the
         # verified-state accessor would do it on its next call anyway).
         from sandbox.connector.sync.verified_state import _save_high_water
-        sync_dir = sync.layout.root / ".sandbox" / "state" / "sync"
+        sync_dir = sync.layout.base / "state" / "sync"
         _save_high_water(sync_dir, bootstrap.registry_version, result.sequence)
 
 def _bundle_signer_pub(registry) -> bytes:
