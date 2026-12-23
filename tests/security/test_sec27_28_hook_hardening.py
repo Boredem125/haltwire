@@ -354,21 +354,23 @@ def test_base_prefix_is_checked():
     assert sys.base_prefix in install_mod._interpreter_dirs()
 
 
-def test_doctor_ok_on_safe_layout_and_flags_unsafe(tmp_path, monkeypatch):
+def test_doctor_ok_on_safe_layout_and_flags_unsafe(tmp_path, doctor_claude):
     from click.testing import CliRunner
 
     from sandbox.cli.connector_cmds import doctor_cmd
 
     init(tmp_path, claude=True, mcp=False)
     r = CliRunner().invoke(doctor_cmd, [str(tmp_path)])
-    assert r.exit_code == 0 and r.output.startswith("OK"), r.output
+    assert r.exit_code == 0 and "Claude: protected" in r.output, r.output
+    assert not r.output.startswith("OK")
+    assert r.output.rstrip().endswith("Result: checks passed")
     # package_src moved into the root -> unsafe
     _set_session(tmp_path, sys.executable, str(tmp_path / "src"))
     r = CliRunner().invoke(doctor_cmd, [str(tmp_path)])
     assert r.exit_code != 0 and "UNSAFE LAYOUT" in r.output
 
 
-def test_doctor_flags_old_style_hook(tmp_path):
+def test_doctor_flags_old_style_hook(tmp_path, doctor_claude):
     from click.testing import CliRunner
 
     from sandbox.cli.connector_cmds import doctor_cmd

@@ -37,3 +37,19 @@ def _no_real_codex_machine_hook(tmp_path_factory, monkeypatch):
     nowhere = tmp_path_factory.mktemp("codexsys") / "absent"
     monkeypatch.setattr(codex_machine, "system_folders", lambda: [nowhere])
     monkeypatch.setenv("HALTWIRE_CODEX_PROJECT_HOOK", "always")
+
+
+@pytest.fixture
+def doctor_claude(tmp_path, monkeypatch):
+    """A single installed Claude CLI, independent of the developer's real agents."""
+    from pathlib import Path
+
+    from sandbox.connector import doctor, install
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path.parent / "empty-claude-home"))
+    monkeypatch.setattr(install, "_version_warnings", lambda: [])
+    monkeypatch.setattr(doctor, "_managed", lambda: [])
+    monkeypatch.setattr(doctor, "_version", lambda *args: (2, 1, 295))
+    monkeypatch.setattr(doctor, "_program", lambda name, *_: (
+        Path(sys.executable) if name == "claude" else None))

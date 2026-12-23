@@ -471,103 +471,31 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             click.echo(f"\nAntigravity detected: run `{_cli_name} init --agy` to protect it too.")
 
 
-def _doctor_hook_check(layout) -> None:
-    """Run the configured PreToolUse hook with a benign Read payload (exec form)."""
-    import json as _json
-    import subprocess as _sp
-
-    settings_data = None
-    for rel in (".claude/settings.local.json", ".claude/settings.json"):
-        p = layout.root / rel
-        if p.is_file():
-            try:
-                settings_data = _json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, _json.JSONDecodeError):
-                continue
-            break
-    if not settings_data:
-        click.echo("Hook check: no settings file found (skipped).")
-        return
-    pre_entries = settings_data.get("hooks", {}).get("PreToolUse", [])
-    our = [e for e in pre_entries if e.get("_sandbox_connector")]
-    if not our:
-        click.echo("Hook check: no connector PreToolUse hook (skipped).")
-        return
-    hook = our[0]["hooks"][0]
-    cmd = hook.get("command", "")
-    args = hook.get("args")
-    payload = _json.dumps({
-        "tool_name": "Read",
-        "tool_input": {"file_path": str(layout.root / "README.md")},
-        "cwd": str(layout.root),
-    })
-    try:
-        if args is not None:
-            # Exec form: command is the exe, args is the vector
-            proc = _sp.run(
-                [cmd, *args],
-                input=payload, capture_output=True, text=True, timeout=15,
-            )
-        else:
-            # Legacy shell-form hook -- refuse to execute through a shell
-            # (subprocess-shell-true risk).  The user should re-run init.
-            click.echo("Hook check: legacy shell-form hook detected; "
-                       "re-run `haltwire init` to upgrade to exec form.", err=True)
-            return
-        if proc.returncode == 0:
-            try:
-                out = _json.loads(proc.stdout)
-                if out.get("hookSpecificOutput", {}).get("hookEventName") == "PreToolUse":
-                    click.echo("Hook check: PreToolUse hook OK (exec form, benign Read).")
-                    return
-            except (_json.JSONDecodeError, ValueError):
-                pass
-        click.echo(f"Hook check: PreToolUse hook returned rc={proc.returncode}.", err=True)
-        if proc.stderr:
-            click.echo(f"  stderr: {proc.stderr[:200]}", err=True)
-    except Exception as exc:  # noqa: BLE001
-        click.echo(f"Hook check: PreToolUse hook failed: {exc}", err=True)
-
-
 @click.command("doctor")
-@click.argument("path", default=".")
-def doctor_cmd(path: str) -> None:
-    """Check the install layout is safe (exit 1 on UNSAFE LAYOUT)."""
-    from sandbox.connector.install import diagnose_layout
-    from sandbox.connector.layout import FolderLayout
+@click.argument("path", default=".", type=click.Path(exists=True, file_okay=False))
+@click.option("--json", "as_json", is_flag=True, help="Emit one JSON report.")
+@click.option("--live", is_flag=True, help="Test through agents using your account and quota.")
+def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
+    """Check installed agents and exercise haltwire in an isolated test folder."""
+    import json
+    from pathlib import Path
 
-    layout = FolderLayout.discover(path)
-    if layout is None:
-        click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
-        raise SystemExit(1)
-    problems = diagnose_layout(layout.root)
-    for p in problems:
-        click.echo(p)
-    notes: list[str] = []
-    try:  # saved patterns that are inert or boundary-less (T0f, T0g): listed, never fatal
-        from sandbox.connector.classify import allow_pattern_gaps
-        from sandbox.connector.policy_versions import enforced_policy
-        from sandbox.connector.runners import stale_patterns
+    from sandbox.connector.doctor import report
 
-        patterns = enforced_policy(layout)[0].shell.allow_patterns
-        for pat, sample in stale_patterns(patterns):
-            notes.append(f"WARNING: allow pattern {pat!r} lists a workspace code runner ({sample}); since "
-                         "ADR 0009 it is inert: runners escalate unless shell.allow_runners is approved "
-                         "by two reviewers. policy.json was not changed.")
-        for g in allow_pattern_gaps(patterns):
-            notes.append(f"WARNING: allow pattern {g!r} has no (\\s|$) boundary or end anchor; the hook now "
-                         "requires whitespace after the match, so e.g. `ls/x.sh` escalates. Add the boundary.")
-    except Exception:  # noqa: BLE001 — the warnings must not break the layout check
-        pass
-    if problems:
-        for n in notes:
-            click.echo(n)
-        raise SystemExit(1)
-    click.echo("OK: connector installed outside the governed folder; hook is isolated and fail-closed.")
-    for n in notes:
-        click.echo(n)
-    # Hook execution check: run the PreToolUse hook with a benign payload
-    _doctor_hook_check(layout)
+    if live:
+        click.echo("Live checks use your agent accounts and quota. Only test trusted installations.",
+                   err=True)
+    result = report(Path(path), live)
+    if as_json:
+        click.echo(json.dumps(result))
+    else:
+        click.echo(result["note"])
+        for agent, row in result["agents"].items():
+            click.echo(f"{agent}: {row['status']} — {row['reason']}. {row['next']}")
+        for warning in result["warnings"]:
+            click.echo(f"WARNING: {warning}")
+        click.echo("Result: " + result["summary"])
+    raise SystemExit(result["exit_code"])
 
 
 @click.command("status")

@@ -168,8 +168,8 @@ def test_uninstall_removes_shell_and_exec(tmp_path):
 # ------------------------------------------------------------------ doctor hook check
 
 
-def test_doctor_checks_hook(tmp_path):
-    """doctor runs the PreToolUse hook and reports OK."""
+def test_doctor_checks_hook(tmp_path, doctor_claude):
+    """doctor verifies both hook verdicts before reporting coverage."""
     from sandbox.connector.install import init_folder
     from sandbox.cli.connector_cmds import doctor_cmd
 
@@ -182,7 +182,7 @@ def test_doctor_checks_hook(tmp_path):
     assert r.exit_code == 0, f"doctor failed: {r.output}"
     out = r.output.lower()
     # Should mention the hook check
-    assert "hook" in out or "ok" in out or "pretooluse" in out
+    assert "claude: protected" in out and "allow and deny" in out and "hook" in out
 
 
 # ------------------------------------------------------------------ agy unquoted

@@ -270,7 +270,7 @@ def test_stale_saved_pattern_without_boundary_cannot_allow_a_path(tmp_path):
     assert len(allow_pattern_gaps(saved.shell.allow_patterns)) == 2
 
 
-def test_doctor_lists_patterns_without_a_boundary(tmp_path, monkeypatch):
+def test_doctor_lists_patterns_without_a_boundary(tmp_path, doctor_claude):
     from click.testing import CliRunner
 
     from sandbox.cli.connector_cmds import doctor_cmd

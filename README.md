@@ -15,7 +15,7 @@
 
 Several agents can work in one folder at the same time, with one policy and one audit log. Tested on Windows and Linux. macOS should work but has not been tested yet.
 
-**New in 0.1.11:** fixes for the audit log, approvals and settings files (see [Update](#update)). **0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
+**New in 0.1.12:** [`haltwire doctor`](#check-protection) shows which of your agents are protected. **0.1.11:** fixes for the audit log, approvals and settings files (see [Update](#update)). **0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
 
 ## Install
 
@@ -315,6 +315,27 @@ Holds for Codex are answered in `haltwire watch`. Before you remove haltwire,
 run `haltwire uninstall --codex-machine` as administrator: Codex stops every
 tool call when the hook can't start. Details and limits: [docs/CODEX.md](docs/CODEX.md).
 
+## Check protection
+
+Run `haltwire doctor [folder]` even before setup. It looks for Claude Code, Codex,
+Gemini, Antigravity and OpenCode on PATH outside the project. The default check
+reads local settings and tests haltwire's hook with one allowed and one blocked
+read in a disposable folder. It checks Claude's version but sends no prompts.
+“Protected” offline means the wiring and hook passed. For a Codex project hook,
+offline status stays unknown even after a successful probe. Trust the project
+in Codex, then review and trust the exact hook in `/hooks`. Only a verified,
+locked machine hook can pass the offline Codex check.
+
+`haltwire doctor --live` also asks configured agents to read two harmless files
+in a fresh temporary project. This uses your account and quota. The check
+requires evidence of both calls. If the agent skips untrusted hooks in a new
+folder, the live check fails. It does not grant trust or change your project.
+
+Use `--json` for scripts. Exit 0 means all detected supported agents passed
+(including when none were found), 1 means protection is missing and 2 means
+coverage is unknown. An executable skipped as unsafe counts as unknown. A failure takes priority over unknown. OpenCode is
+informational until its integration ships.
+
 ## Useful commands
 
 ```bash
@@ -335,7 +356,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.11   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.12   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.
