@@ -93,6 +93,9 @@ def default_reviewer() -> str:
 def _valid_for(approval: dict[str, Any], record: dict[str, Any], layout: FolderLayout | None = None) -> bool:
     from sandbox.connector.signing import verify_approval
 
+    if (record.get("kind") == "command" and record.get("fp_v") == 2
+            and record.get("fingerprint") != _binding_fingerprint(record)):
+        return False
     if not (verify_approval(approval)
             and all(approval.get(k) == record.get(k) for k in ("request_id", "command", "fingerprint"))):
         return False
@@ -194,6 +197,10 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
         rec["requires_dual"] = True
         rec["dual_reason"] = "approval_fatigue"
 
+    # Bind local dual approvals too, including a newly raised oversight floor.
+    if rec.get("kind") == "command" and rec.get("fp_v") == 2:
+        rec["fingerprint"] = _binding_fingerprint(rec)
+
     # Only approvals that verify AND are for exactly this request count: an
     # altered approval, or a request changed after it was approved, drops out.
     approvals = [a for a in rec.get("approvals") or [] if _valid_for(a, rec, layout)]
@@ -209,7 +216,7 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
             queue._activity(f"APPROVED 1/2  {request_id}  by {reviewer_id}  (dual control: needs a second reviewer)")
             return {"status": "awaiting_second", "approvals": len(approvals), **extra}
 
-    result = await FolderBroker().execute(rec, reviewer_id, reason)
+    result = await FolderBroker(project_root=layout.root).execute(rec, reviewer_id, reason)
     result.setdefault("approved_at", approved_at)
     if approvals:
         result["approvals"] = approvals
@@ -1008,7 +1015,7 @@ async def apply_external(
 
     # Execute via the broker (C8: uses the record's cwd and root)
     reviewer_id = approvers_list[0]["user_id"]
-    result = await FolderBroker().execute(claimed_rec, reviewer_id, "")
+    result = await FolderBroker(project_root=layout.root).execute(claimed_rec, reviewer_id, "")
     result.setdefault("approved_at", time.time())
     result["remote_approvals"] = [d["envelope"] for d in approvers_list]
     result["approved_by"] = [

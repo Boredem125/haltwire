@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -25,6 +26,7 @@ from sandbox.connector.hook_templates import (
 )
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import default_policy, save_policy
+from sandbox.connector.quiet import _git_program, git_probe
 
 _MARKER = "_sandbox_connector"
 _SETTINGS_CANDIDATES = (".claude/settings.local.json", ".claude/settings.json")
@@ -110,13 +112,55 @@ def _version_warnings() -> list[str]:
     return []
 
 
+def _read_settings(path: Path) -> dict[str, Any]:
+    try:
+        if path.is_symlink():
+            raise ValueError("settings file is a symbolic link")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        if path.name == ".mcp.json":
+            if not isinstance(data.get("mcpServers", {}), dict):
+                raise ValueError("expected mcpServers to be an object")
+        elif path.name != "hooks.json":
+            hooks = data.get("hooks", {})
+            if not isinstance(hooks, dict):
+                raise ValueError("expected hooks to be an object")
+            for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure",
+                          "SessionStart", "UserPromptSubmit", "BeforeTool"):
+                entries = hooks.get(event, [])
+                if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+                    raise ValueError(f"invalid {event} hook list")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        raise InstallLayoutError(f"Cannot read {path}. Settings unchanged. {exc}") from exc
+
+
+def _write_settings(path: Path, data: dict[str, Any]) -> None:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                         delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(data, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise InstallLayoutError(f"Cannot update {path}. Settings unchanged. {exc}") from exc
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def write_mcp_json(layout: FolderLayout) -> Path:
     """Write project-scope `.mcp.json` for Claude Code (merged, non-clobbering)."""
     path = layout.root / ".mcp.json"
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+    existing = _read_settings(path)
     servers = existing.setdefault("mcpServers", {})
     cmd, args = _mcp_command()
     servers["sandbox"] = {
@@ -125,7 +169,7 @@ def write_mcp_json(layout: FolderLayout) -> Path:
         "args": [*args, str(layout.root)],
         "env": {"PYTHONPATH": _package_src(), "SANDBOX_PACKAGE_SRC": _package_src()},
     }
-    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _write_settings(path, existing)
     return path
 
 
@@ -231,7 +275,7 @@ def _resolve_bash(root: Path) -> str | None:
 
         # 3. git-derived
         try:
-            git_path = shutil.which("git")
+            git_path = _git_program(str(root))
             if git_path:
                 # git is usually at <root>\cmd\git.exe or <root>\bin\git
                 git_dir = os.path.dirname(os.path.realpath(git_path))
@@ -242,7 +286,7 @@ def _resolve_bash(root: Path) -> str | None:
             pass
         try:
             ep = subprocess.run(
-                ["git", "--exec-path"], capture_output=True, text=True, timeout=5,
+                git_probe(str(root), "--exec-path"), capture_output=True, text=True, timeout=5,
             ).stdout.strip()
             if ep:
                 # exec-path is usually <root>/libexec/git-core
@@ -342,13 +386,10 @@ def write_agy_hooks(layout: FolderLayout, python: str | None = None) -> Path:
     """Write .agents/hooks.json for Antigravity (agy), merging with existing."""
     py = python or sys.executable
     path = layout.root / ".agents" / "hooks.json"
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+    existing = _read_settings(path)
     existing[_AGY_MARKER] = _agy_hook_entry(py)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _write_settings(path, existing)
     return path
 
 
@@ -356,10 +397,7 @@ def write_gemini_hooks(layout: FolderLayout, python: str | None = None) -> Path:
     """Write .gemini/settings.json hooks for Gemini CLI, merging with existing."""
     py = python or sys.executable
     path = layout.root / ".gemini" / "settings.json"
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+    existing = _read_settings(path)
     hooks = existing.setdefault("hooks", {})
     before_tool = hooks.setdefault("BeforeTool", [])
     # Remove any existing entry with our marker name
@@ -372,7 +410,7 @@ def write_gemini_hooks(layout: FolderLayout, python: str | None = None) -> Path:
     ]
     before_tool.insert(0, _gemini_hook_entry(py))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _write_settings(path, existing)
     return path
 
 
@@ -392,7 +430,7 @@ def _remove_agy_hooks(layout: FolderLayout) -> None:
             except OSError:
                 pass
         else:
-            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            _write_settings(path, data)
     except (OSError, json.JSONDecodeError):
         pass
 
@@ -424,7 +462,7 @@ def _remove_gemini_hooks(layout: FolderLayout) -> None:
             except OSError:
                 pass
         else:
-            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            _write_settings(path, data)
     except (OSError, json.JSONDecodeError):
         pass
 
@@ -448,7 +486,19 @@ def init(
     """
     layout = FolderLayout(root)
     _refuse_in_root(layout.root)
+    # Check every requested merge before changing the first configuration.
+    if claude:
+        for rel in _SETTINGS_CANDIDATES:
+            candidate = layout.root / rel
+            if candidate.exists() or candidate.is_symlink():
+                _read_settings(candidate)
+                break
+    for enabled, rel in ((mcp, ".mcp.json"), (agy, ".agents/hooks.json"),
+                         (gemini, ".gemini/settings.json")):
+        if enabled:
+            _read_settings(layout.root / rel)
     layout.ensure_dirs()
+    git_warnings = ensure_runtime_excludes(layout)
     try:  # the random id that names this workspace's folder in the key home (ADR 0007 1.2)
         from sandbox.connector.keyhome import workspace_id
 
@@ -538,7 +588,7 @@ def init(
         "agy_hooks": str(agy_hooks_path) if agy_hooks_path else None,
         "gemini_hooks": str(gemini_hooks_path) if gemini_hooks_path else None,
         "policy": str(layout.policy_file),
-        "warnings": warnings,
+        "warnings": warnings + git_warnings + tracked_runtime_warnings(layout),
     }
 
 
@@ -546,7 +596,7 @@ def _git_exclude_path(root: Path) -> Path | None:
     """Find the git exclude file using rev-parse (handles worktrees, monorepos)."""
     try:
         r = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--git-path", "info/exclude"],
+            git_probe(str(root), "-C", str(root), "rev-parse", "--git-path", "info/exclude"),
             capture_output=True, text=True, timeout=5,
         )
         if r.returncode != 0:
@@ -554,6 +604,9 @@ def _git_exclude_path(root: Path) -> Path | None:
         p = Path(r.stdout.strip())
         if not p.is_absolute():
             p = root / p
+        if (p.parent.is_symlink() or p.parent.is_junction() or p.is_symlink()
+                or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1))):
+            return None
         return p.resolve()
     except Exception:  # noqa: BLE001
         return None
@@ -563,7 +616,7 @@ def _git_toplevel(root: Path) -> Path | None:
     """Get the git working tree root via rev-parse --show-toplevel."""
     try:
         r = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            git_probe(str(root), "-C", str(root), "rev-parse", "--show-toplevel"),
             capture_output=True, text=True, timeout=5,
         )
         if r.returncode != 0:
@@ -571,6 +624,85 @@ def _git_toplevel(root: Path) -> Path | None:
         return Path(r.stdout.strip()).resolve()
     except Exception:  # noqa: BLE001
         return None
+
+
+_RUNTIME_PATHS = ("hooks/", "session.json", "policy_history/", "workspace_id")
+
+
+def tracked_runtime_warnings(layout: FolderLayout) -> list[str]:
+    """Excludes never remove paths already in the index."""
+    try:
+        result = subprocess.run(
+            git_probe(str(layout.root), "-C", str(layout.root), "ls-files", "-z", "--",
+                      *(f".sandbox/{name}" for name in _RUNTIME_PATHS)),
+            capture_output=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ["Could not check whether Git tracks haltwire runtime files."]
+    return [f"Runtime file already tracked by Git: {os.fsdecode(name)!r}"
+            for name in result.stdout.split(b"\0") if name]
+
+
+def runtime_exclude_warnings(layout: FolderLayout) -> list[str]:
+    if any(layout.state_dir.glob("git-excludes-failed-*")):
+        return ["Git info/exclude could not be updated. Runtime files may be visible to Git."]
+    return []
+
+
+def ensure_runtime_excludes(layout: FolderLayout, *, session_id: str | None = None) -> list[str]:
+    """Claim the attempt across hook processes. Explicit init can always retry."""
+    import hashlib
+
+    if not any((parent / ".git").exists() for parent in (layout.root, *layout.root.parents)):
+        return []
+    key = hashlib.sha256((session_id or "").encode("utf-8", "replace")).hexdigest()
+    attempt = layout.state_dir / f"git-excludes-failed-{key}"
+    try:
+        attempt.touch(exist_ok=False)
+    except FileExistsError:
+        if session_id is not None:
+            return runtime_exclude_warnings(layout)
+    except OSError as exc:
+        return [f"Cannot record Git info/exclude attempt: {exc}"]
+
+    warnings = _write_runtime_excludes(layout)
+    if not warnings:
+        for marker in layout.state_dir.glob("git-excludes-failed-*"):
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return warnings
+
+
+def _write_runtime_excludes(layout: FolderLayout) -> list[str]:
+    """Add project-relative rules in Git's shared exclude file, including worktrees."""
+    exclude = _git_exclude_path(layout.root)
+    top = _git_toplevel(layout.root)
+    if exclude is None or top is None or not layout.root.is_relative_to(top):
+        return ["Cannot locate a safe Git info/exclude for haltwire runtime files."]
+    prefix = layout.base.relative_to(top).as_posix()
+    if "\n" in prefix or "\r" in prefix:
+        return ["Cannot exclude a project path containing a newline."]
+    prefix = re.sub(r"([\\*?\[\]])", r"\\\1", prefix)
+    try:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        data = exclude.read_bytes() if exclude.exists() else b""
+        lines = data.splitlines()
+        missing = [f"/{prefix}/{name}".encode() for name in _RUNTIME_PATHS
+                   if f"/{prefix}/{name}".encode() not in lines]
+        if missing:
+            with exclude.open("ab") as out:
+                if data and not data.endswith(b"\n"):
+                    out.write(b"\n")
+                out.write(b"\n".join(missing) + b"\n")
+        # New installs and upgraded projects avoid spawning Git on each tool use.
+        marker = layout.state_dir / "git-excludes-v1"
+        if not marker.exists():
+            marker.touch(exist_ok=False)
+    except OSError as exc:
+        return [f"Could not set up Git runtime excludes: {exc}"]
+    return []
 
 
 def _existing_canaries_valid(layout: FolderLayout) -> dict | None:
@@ -987,10 +1119,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
         target = layout.root / ".claude" / "settings.local.json"
         target.parent.mkdir(parents=True, exist_ok=True)
 
-    try:
-        existing = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+    existing = _read_settings(target)
 
     hooks = existing.setdefault("hooks", {})
     py = python or sys.executable  # absolute interpreter recorded in session.json
@@ -1059,7 +1188,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     }
     ptuf.insert(0, ptuf_entry)
 
-    target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    _write_settings(target, existing)
     return target
 
 
@@ -1118,7 +1247,7 @@ def uninstall(root: str | Path, *, keep_data: bool = False) -> dict[str, Any]:
                     except OSError:
                         pass
             else:
-                target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+                _write_settings(target, existing)
             removed_entry = True
 
     # Remove our MCP server entry from .mcp.json
@@ -1134,7 +1263,7 @@ def uninstall(root: str | Path, *, keep_data: bool = False) -> dict[str, Any]:
                 if _is_json_empty(mcp_data):
                     mcp_json.unlink(missing_ok=True)
                 else:
-                    mcp_json.write_text(json.dumps(mcp_data, indent=2), encoding="utf-8")
+                    _write_settings(mcp_json, mcp_data)
         except (OSError, json.JSONDecodeError):
             pass
 

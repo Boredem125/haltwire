@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.broker.privilege_broker import PrivilegeBroker
+from sandbox.connector.layout import command_cwd
 
 # Provenance fields carried from the claimed request into the done-record so the
 # signature covers who/what/why, not just the outcome.
@@ -90,7 +91,8 @@ def _refusal_record(
 
 
 class FolderBroker:
-    def __init__(self, exec_timeout: int = 120) -> None:
+    def __init__(self, exec_timeout: int = 120, *, project_root: Path | None = None) -> None:
+        self._project_root = project_root
         self._exec_timeout = exec_timeout
 
     async def execute(
@@ -123,6 +125,19 @@ class FolderBroker:
                 "record missing fp_v=2 or tool_name; re-run sandbox init",
             )
         has_fp_v2 = True
+
+        # Recheck after approval. A folder can have become a link while waiting.
+        try:
+            project = self._project_root or Path(root).resolve(strict=True)
+            if Path(root) != project or Path(command_cwd(project, exec_cwd)) != Path(exec_cwd):
+                raise ValueError("command folder changed")
+        except (OSError, ValueError, RuntimeError, TypeError):
+            if self._project_root is not None:
+                from sandbox.connector.hook_eval import audit_cwd_refusal
+                from sandbox.connector.layout import FolderLayout
+                audit_cwd_refusal(FolderLayout(self._project_root), tool_name, command, exec_cwd)
+            return _refusal_record(record, reviewer_id, "INVALID_CWD",
+                                   "Command folder changed or is outside the project")
 
         # Read session for shell paths
         session = _read_session(root)
@@ -199,7 +214,7 @@ class FolderBroker:
             if script_index is not None and script_index < len(argv):
                 script_operand = argv[script_index]
             else:
-                script_operand = rec_script.get("rel", "")
+                script_operand = Path(root) / rec_script.get("rel", "")
 
             script_path = cwd_path / script_operand
 
@@ -272,7 +287,7 @@ class FolderBroker:
                     if script_index is not None and script_index < len(argv):
                         sp = Path(exec_cwd).resolve() / argv[script_index]
                     else:
-                        sp = Path(exec_cwd).resolve() / rec_script.get("rel", "")
+                        sp = Path(root) / rec_script.get("rel", "")
                     post_hash = posix_rehash(sp)
                     if post_hash and post_hash != rec_script.get("sha256", ""):
                         script_changed_during_run = True
@@ -290,6 +305,7 @@ class FolderBroker:
             "stderr": stderr,
             "command": command,
             "command_original": record.get("command_original", command),
+            "fingerprint": record.get("fingerprint"),
             "exec_cwd": exec_cwd,
             "root": root,
         }

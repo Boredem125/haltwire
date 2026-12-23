@@ -115,22 +115,36 @@ def build_server(root: Path | None = None) -> Any:
         return _done_to_result(done, layout, policy)
 
     @mcp.tool()
-    async def run_privileged(command: str, reason: str = "") -> dict[str, Any]:
+    async def run_privileged(command: str, reason: str = "", cwd: str = "") -> dict[str, Any]:
         """Request a privileged shell command. A human approves; you get the output.
 
         The command runs OUTSIDE the sandbox on your behalf — you never receive
         root yourself. Returns the captured stdout/stderr on approval.
         """
+        import secrets
+        from sandbox.connector.approval import _binding_fingerprint
+        from sandbox.connector.layout import command_cwd
+
+        # MCP has no per-call working directory unless the client supplies one.
+        try:
+            here = Path.cwd().resolve()
+            default = here if here.is_relative_to(layout.root) else layout.root
+            folder = command_cwd(layout.root, cwd or str(default))
+        except (OSError, ValueError, RuntimeError):
+            from sandbox.connector.hook_eval import audit_cwd_refusal
+            audit_cwd_refusal(layout, "Bash", command, cwd)
+            return {"status": "refused", "reason": "INVALID_CWD: folder outside project or missing"}
         # T12c: resolve script binding and stamp fp_v=2
         from sandbox.connector.script_pin import resolve as _resolve_script
-        _sr = _resolve_script(command, "Bash", str(layout.root), str(layout.root))
+        _sr = _resolve_script(command, "Bash", folder, str(layout.root))
         record = {
             "root": str(layout.root),
             "origin": "mcp",
             "trigger": ["shell"],
             "kind": "command",
             "command": command,
-            "exec_cwd": str(layout.root),
+            "exec_cwd": folder,
+            "request_id": secrets.token_hex(8),
             "reason": reason or "MCP run_privileged",
             "agent": {"kind": "mcp"},
             "execute_on_approve": True,
@@ -140,6 +154,7 @@ def build_server(root: Path | None = None) -> Any:
             "script_unbound": _sr.script_unbound,
             "script_preview": _sr.script_preview,
         }
+        record["fingerprint"] = _binding_fingerprint(record)
         return await _submit_and_wait(record)
 
     @mcp.tool()

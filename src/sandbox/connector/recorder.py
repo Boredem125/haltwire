@@ -27,7 +27,8 @@ class FolderRecorder(SessionRecorder):
         session_id: str = "",
         originals_dir: str | Path | None = None,
     ):
-        super().__init__(jail_dir, session_id)
+        super().__init__(jail_dir, targeted=True)
+        self.session_id = session_id
         self.originals_dir = Path(originals_dir) if originals_dir else None
 
     def snapshot_file(self, rel_path: str, reason: str = "") -> dict[str, Any] | None:
@@ -49,7 +50,7 @@ class FolderRecorder(SessionRecorder):
 
         # Store in content-addressed originals if configured
         original_hash = None
-        if self.originals_dir:
+        if self.originals_dir and stat.sha256 is not None:
             original_hash = self._store_original(abs_path, stat.sha256)
 
         return {
@@ -60,6 +61,8 @@ class FolderRecorder(SessionRecorder):
             "mtime_ns": stat.mtime_ns,
             "sha256": stat.sha256,
             "original_hash": original_hash,
+            **({"backup_skipped": "size limit exceeded" if stat.size > self._max_file_bytes
+                else "hash unavailable"} if stat.sha256 is None else {}),
             "reason": reason,
         }
 

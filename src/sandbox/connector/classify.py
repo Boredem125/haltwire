@@ -326,6 +326,9 @@ def _everyday(command: str, shell: str, root: str, cwd: str, policy: FolderPolic
 
 
 def _read_denied(glob: str, trigger: str, **where: str) -> Classification:
+    if glob == read_deny._TOO_MANY:
+        return Classification("deny", trigger, reason="too many paths to check safely. Retry with fewer paths.",
+                              reason_code="READ_DENIED_BUDGET", **where)
     return Classification(
         "deny", trigger, reason=f"this folder's policy keeps the agent from reading it (read.deny_globs: {glob!r})",
         reason_code="READ_DENIED", **where)
@@ -1134,7 +1137,7 @@ class _KeyHomeScan:
         self.bases = bases
         self.seen: dict[tuple[str, str, bool], str] = {}
         self.lookups = 0
-        self.spent = 0.0  # seconds in filesystem lookups: not charged to the 100 ms lexing budget
+        self.spent = 0.0  # elapsed seconds in filesystem lookups
 
     def timed_touches(self, cand: str, base: str, search: bool, resolve: bool) -> str:
         t = time.monotonic()
@@ -1144,7 +1147,7 @@ class _KeyHomeScan:
             self.spent += time.monotonic() - t
 
 
-def _key_home_hit(seg: shellwords.Segment, deadline: float, scan: _KeyHomeScan,
+def _key_home_hit(seg: shellwords.Segment, deadline: shellwords.Deadline, scan: _KeyHomeScan,
                   reasons: set[str]) -> str | None:
     """A word or redirect target that names (or, for a recursive command, contains) the key
     home, however it is spelled (ADR 0007 1.4)."""
@@ -1153,7 +1156,7 @@ def _key_home_hit(seg: shellwords.Segment, deadline: float, scan: _KeyHomeScan,
     search = _searches(seg)
     words = [w.raw for w in seg.words] + [t.raw for op, t in seg.redirs if not _fd_dup(op, t)]
     for raw in dict.fromkeys(words):
-        shellwords.check_deadline(deadline + scan.spent)
+        shellwords.check_deadline(deadline)
         for cand in _word_candidates(raw):
             for base in scan.bases:
                 key = (cand, base, search)
@@ -1169,7 +1172,10 @@ def _key_home_hit(seg: shellwords.Segment, deadline: float, scan: _KeyHomeScan,
                         scan.lookups += 1
                     else:
                         reasons.add("key_home_unchecked")
+                    started = time.thread_time()
                     kind = scan.seen[key] = scan.timed_touches(cand, base, search, resolve)
+                    deadline.exclude_lookup_cpu(started)
+                    shellwords.check_deadline(deadline)
                 if kind:
                     return "key home" if kind == "inside" else "key home (a recursive search from here reaches it)"
     return None
@@ -1188,7 +1194,7 @@ def _track_cd(seg: shellwords.Segment, scan: _KeyHomeScan) -> None:
         return
 
 
-def _seg_path_hit(seg: shellwords.Segment, deadline: float, dot_rule: bool = True,
+def _seg_path_hit(seg: shellwords.Segment, deadline: shellwords.Deadline, dot_rule: bool = True,
                   scan: _KeyHomeScan | None = None, reasons: set[str] | None = None) -> str | None:
     """The protected path a word or redirect target of the segment names or globs onto.
     A redirect that writes also may not name the write-only paths (``.git/config``)."""
@@ -1215,10 +1221,11 @@ def _seg_path_hit(seg: shellwords.Segment, deadline: float, dot_rule: bool = Tru
                 _destructive_to_config = True
 
     for w, writes in [(w, writer) for w in seg.words] + targets:
-        shellwords.check_deadline(deadline + (scan.spent if scan else 0.0))
+        shellwords.check_deadline(deadline)
         if not _may_name_protected(w):
             continue
         for comps in _word_components(w.raw):
+            shellwords.check_deadline(deadline)
             keys = _seq_hit(comps, _KEY_SEQS, dot_rule=False)
             if keys:
                 return "/".join(keys)
@@ -1360,7 +1367,7 @@ def _writes_file(seg: shellwords.Segment) -> bool:
             or bool(seg.words and "tee" in shellwords.bases(seg.words[0].raw)))
 
 
-def _analyse(command: str, shell: str, deadline: float, depth: int, dot_rule: bool = True,
+def _analyse(command: str, shell: str, deadline: shellwords.Deadline, depth: int, dot_rule: bool = True,
              info: dict[str, Any] | None = None,
              scan: _KeyHomeScan | None = None) -> tuple[tuple[str, str] | None, set[str]]:
     lexed = shellwords.lex(command, shell, deadline)
@@ -1423,7 +1430,7 @@ def _analyse(command: str, shell: str, deadline: float, depth: int, dot_rule: bo
                 reasons.add("nesting_depth")
                 continue
             try:
-                deny, inner = _analyse(w.raw, "bash", deadline + scan.spent, depth + 1, dot_rule, scan=scan)
+                deny, inner = _analyse(w.raw, "bash", deadline, depth + 1, dot_rule, scan=scan)
             except shellwords.LexError:
                 reasons.add("inner_lex_error")
                 continue
@@ -1445,11 +1452,16 @@ def analyse_shell(command: str, shell: str = "bash", cwd: str = "") -> ShellAnal
     if bound:
         return ShellAnalysis(deny=bound)
     info: dict[str, Any] = {}
-    keyhome.warm(cwd)  # first lookups are not charged to the 100 ms lexing budget
+    deadline = shellwords.Deadline()
     try:
-        deny, reasons = _analyse(command, shell, time.monotonic() + shellwords.DEADLINE_SECONDS, 0,
+        started = time.thread_time()
+        keyhome.warm(cwd)
+        deadline.exclude_lookup_cpu(started)
+        shellwords.check_deadline(deadline)
+        deny, reasons = _analyse(command, shell, deadline, 0,
                                  dot_rule=shell != "pwsh", info=info,
                                  scan=_KeyHomeScan([cwd or os.getcwd()]))
+        shellwords.check_deadline(deadline)
     except shellwords.Bound as exc:
         return ShellAnalysis(deny=(exc.code, f"SANDBOX DENIED: {exc}"))
     except shellwords.LexError as exc:
@@ -1518,6 +1530,26 @@ def _protected_write(target: str, layout: FolderLayout, base: str) -> str:
     return ""
 
 
+def _missing_sentence(path: str, base: str) -> bool:
+    """Only discount sentence-like values if the complete literal name is absent."""
+    if keyhome.is_network_path(path) or any(c in path for c in "*?[]"):
+        return False
+    # A space before a slash alone may be a Windows directory suffix.
+    embedded = re.search(r"\S\s+\w+\s+([A-Za-z]:)?/[^/]", path)
+    if not embedded and not re.search(r"\.\w+\s+\S.+[.!]\s+\w", path):
+        return False
+    if os.name == "nt" and embedded and embedded.group(1):
+        # A drive designator in the middle cannot name a Windows directory.
+        return True
+    try:
+        (Path(base) / path).lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False  # inaccessible or ambiguous
+    return False
+
+
 def _private_argument(args: dict[str, Any], base: str) -> bool:
     """Check whole argument values, never substrings of a message or document."""
     pending: list[Any] = [args]
@@ -1552,7 +1584,8 @@ def _private_argument(args: dict[str, Any], base: str) -> bool:
                             head, sep, _ = path.partition("/")
                             if sep and " " in head.rstrip(". ") and not Path(base, head).is_dir():
                                 continue
-                        return True
+                        if traversal or not _missing_sentence(path, base):
+                            return True
     return False
 
 

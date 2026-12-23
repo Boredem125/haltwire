@@ -589,6 +589,8 @@ def status_cmd(path: str, as_json: bool) -> None:
     policy = load_policy(layout.policy_file)
     queue = EscalationQueue(layout)
     pending = queue.list_pending()
+    from sandbox.connector.audit import audit_error
+    failure = audit_error(layout.audit_dir)
 
     from sandbox.connector.policy_versions import version_info
     from sandbox.connector.sync.state import is_managed, is_locked
@@ -609,6 +611,9 @@ def status_cmd(path: str, as_json: bool) -> None:
         except Exception:  # noqa: BLE001
             quarantine_reason = "unknown"
 
+    from sandbox.connector.install import runtime_exclude_warnings, tracked_runtime_warnings
+
+    git_warnings = runtime_exclude_warnings(layout) + tracked_runtime_warnings(layout)
     # Canary state
     _canary_file = layout.state_dir / "canaries.json"
     canaries_active = _canary_file.is_file()
@@ -646,6 +651,8 @@ def status_cmd(path: str, as_json: bool) -> None:
             "frozen": quarantined,
             "frozen_reason": quarantine_reason,
             "frozen_kind": quarantine_kind if quarantined else "",
+            "audit_error": failure,
+            "git_warnings": git_warnings,
             "canaries": {"active": canaries_active, "count": canary_count, "warnings": canary_warnings},
         }
         # T9a: additive top-level keys for managed workspaces
@@ -658,6 +665,8 @@ def status_cmd(path: str, as_json: bool) -> None:
         return
 
     click.echo(f"Root:     {layout.root}")
+    if failure:
+        click.echo(f"AUDIT ERROR: {failure}. Records may be missing. Run haltwire verify.")
     click.echo(f"Policy:   {_describe_version(version)}")
     click.echo(f"Triggers: {policy.triggers.model_dump()}")
     click.echo(f"Template: {policy.preset or 'none'}")
@@ -705,7 +714,7 @@ def status_cmd(path: str, as_json: bool) -> None:
         click.echo(f"Canaries: {canary_count} planted")
     else:
         click.echo("Canaries: disabled")
-    for _cw in canary_warnings:
+    for _cw in canary_warnings + git_warnings:
         click.echo(f"  WARNING: {_cw}")
     click.echo(f"Pending:  {len(pending)}")
     # T9a: load decision state for per-request refusals
@@ -1230,6 +1239,8 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
                     + " ***") if rec.get("requires_dual") else ""
             click.echo(f"Risk    : {risk.get('score','?')}/100 -> {band}{dual}")
         click.echo(f"Command : {rec.get('command', '')}")
+        if rec.get("exec_cwd"):
+            click.echo(f"Folder  : {rec['exec_cwd']}")
         click.echo(f"Agent says: {rec.get('described_as') or '(no description)'}")
         actions = rec.get("actual_actions") or []
         if actions:
@@ -1273,8 +1284,14 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
         else:
             click.echo("  skipped (left pending)")
 
+    from sandbox.connector.audit import audit_error
+    last_failure = ""
     try:
         while True:
+            failure = audit_error(layout.audit_dir)
+            if failure and failure != last_failure:
+                click.echo(f"AUDIT ERROR: {failure}. Records may be missing. Run haltwire verify.")
+            last_failure = failure
             for rec in queue.list_pending():
                 # Don't re-prompt this reviewer for a request only someone else can finish.
                 if rec["request_id"] in seen_awaiting:

@@ -41,20 +41,23 @@ class SessionRecorder:
         jail_dir: str | Path,
         ignore_dirs: "os.PathLike[str] | list[str] | tuple[str, ...] | None" = None,
         max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+        *,
+        targeted: bool = False,
     ) -> None:
         self._jail_dir = Path(jail_dir)
         self._logs_dir = self._jail_dir / ".sandbox_logs"
-        self._logs_dir.mkdir(parents=True, exist_ok=True)
         self._logs_file = self._logs_dir / "logs.txt"
         self._modified_file = self._logs_dir / "modified.txt"
         self._trash_dir = self._jail_dir / ".trash"
-        self._trash_dir.mkdir(parents=True, exist_ok=True)
         self._ignore_dirs = frozenset(ignore_dirs or _DEFAULT_IGNORE_DIRS)
         self._max_file_bytes = max_file_bytes
         # relpath -> FileStat, so scan_changes can detect *modification*, not
         # just creation/deletion (bug 2).
         self._known_files: dict[str, FileStat] = {}
-        self._scan_initial()
+        if not targeted:
+            self._logs_dir.mkdir(parents=True, exist_ok=True)
+            self._trash_dir.mkdir(parents=True, exist_ok=True)
+            self._scan_initial()
 
     def _walk(self) -> Iterator[str]:
         """Yield jail-relative paths of every tracked file (shared by the

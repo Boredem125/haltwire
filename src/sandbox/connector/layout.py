@@ -45,6 +45,24 @@ def _ensure_ignore(path: Path) -> None:
         f.write(b"*\n")
 
 
+def resolve_cwd(root: Path, value: str) -> Path:
+    """Classify in the agent's actual folder, even when returning from outside."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("missing command folder")
+    folder = (root / value).resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError("command folder is not a directory")
+    return folder
+
+
+def command_cwd(root: Path, value: str) -> str:
+    """Broker execution requires a directory inside the project."""
+    folder = resolve_cwd(root, value)
+    if not folder.is_relative_to(root):
+        raise ValueError("command folder must be a directory inside the project")
+    return str(folder)
+
+
 class FolderLayout:
     """Resolves the ``.sandbox/`` tree for a project *root*."""
 

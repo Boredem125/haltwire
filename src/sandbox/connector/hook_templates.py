@@ -448,7 +448,7 @@ def main():
             sys.path.insert(0, package_src)
         from sandbox.connector.hook_eval import session_start_context
         from sandbox.connector.layout import FolderLayout
-        context = session_start_context(FolderLayout(root))
+        context = session_start_context(FolderLayout(root), payload.get("session_id"))
     except Exception:
         # Fallback minimal message if the package can't be imported.
         context = (

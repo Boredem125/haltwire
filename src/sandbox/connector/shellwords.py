@@ -8,7 +8,7 @@ design is one-sided on purpose: a lexer bug can only add an escalation, never an
 
 Stdlib only, one linear pass over the raw string (no regex over it), and every limit
 raises ``Bound`` so the caller denies: 32 KiB, nesting 8, 4,096 words, 256 quote pieces
-in one word, and a 100 ms deadline checked per segment.
+in one word, 100 ms of thread CPU time and a fixed elapsed-time ceiling.
 """
 from __future__ import annotations
 
@@ -21,6 +21,18 @@ MAX_DEPTH = 8
 MAX_WORDS = 4096
 MAX_PIECES = 256
 DEADLINE_SECONDS = 0.1
+MAX_ELAPSED_SECONDS = 2.1  # includes the existing two seconds for filesystem checks
+
+
+@dataclass
+class Deadline:
+    """One pair of deadlines shared by the lexer, path checks and nested commands."""
+    wall: float = field(default_factory=lambda: time.monotonic() + MAX_ELAPSED_SECONDS)
+    cpu: float = field(default_factory=lambda: time.thread_time() + DEADLINE_SECONDS)
+
+    def exclude_lookup_cpu(self, started: float) -> None:
+        """Credit only the lookup's thread CPU. The shared wall deadline never moves."""
+        self.cpu += time.thread_time() - started
 
 
 class Bound(Exception):
@@ -57,9 +69,14 @@ class Lexed:
     reasons: set[str]
 
 
-def check_deadline(deadline: float) -> None:
+def check_deadline(deadline: Deadline | float) -> None:
+    # Explicit monotonic deadlines remain supported for callers with their own budget.
+    if isinstance(deadline, Deadline):
+        if time.thread_time() > deadline.cpu:
+            raise Bound("SHELL_DEADLINE", "analysis exceeded its 100 ms CPU budget")
+        deadline = deadline.wall
     if time.monotonic() > deadline:
-        raise Bound("SHELL_DEADLINE", "analysis exceeded its 100 ms deadline")
+        raise Bound("SHELL_DEADLINE", "analysis exceeded its elapsed time limit")
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +88,7 @@ _PCT_VAR = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")  # cmd-style %NAME% at a word
 
 
 class _Lexer:
-    def __init__(self, s: str, deadline: float) -> None:
+    def __init__(self, s: str, deadline: Deadline | float) -> None:
         self.s, self.n, self.i = s, len(s), 0
         self.deadline = deadline
         self.segs: list[Segment] = []
@@ -305,7 +322,7 @@ _PS_SPLIT = frozenset("&|(){}<>,")  # flagged, and they end the word and the seg
 _PS_MARK = frozenset("$%!^@`#")  # flagged, kept in the word
 
 
-def _lex_pwsh(s: str, deadline: float) -> Lexed:
+def _lex_pwsh(s: str, deadline: Deadline | float) -> Lexed:
     lx = _Lexer(s, deadline)
     n = len(s)
     while lx.i < n:
@@ -352,10 +369,10 @@ def _lex_pwsh(s: str, deadline: float) -> Lexed:
     return Lexed(lx.segs, lx.reasons)
 
 
-def lex(command: str, shell: str = "bash", deadline: float | None = None) -> Lexed:
+def lex(command: str, shell: str = "bash", deadline: Deadline | float | None = None) -> Lexed:
     """Lex *command*. Raises ``Bound`` or ``LexError``; the caller denies on either."""
     if deadline is None:
-        deadline = time.monotonic() + DEADLINE_SECONDS
+        deadline = Deadline()
     if shell == "pwsh":
         return _lex_pwsh(command, deadline)
     return _Lexer(command, deadline).run()

@@ -73,6 +73,7 @@ def ensure_color_system() -> None:
 # entry point for `from sandbox.tui.app import HaltwireApp`).
 ensure_color_system()
 
+from rich.text import Text
 from textual import on, work  # noqa: E402
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -96,12 +97,28 @@ if os.environ.get("TEXTUAL_COLOR_SYSTEM") and _tc.COLOR_SYSTEM != os.environ["TE
 # ---------------------------------------------------------------------------
 
 
+def _approval_succeeded(outcome: dict[str, Any]) -> bool:
+    status = outcome.get("status")
+    result = outcome.get("result", {})
+    return (status in ("executed", "approved") and isinstance(result, dict)
+            and result.get("state", status) in ("executed", "approved"))
+
+
+def _full_text(value: object, limit: int | None = None, style: str = "") -> Text:
+    """Only static labels use markup. Keep newlines and expose other controls."""
+    raw = str(value)
+    text = "".join(c if c.isprintable() or c == "\n" else ascii(c)[1:-1] for c in raw[:limit])
+    if limit is not None and len(raw) > limit:
+        text += "... (truncated)"
+    return Text(text, style=style)
+
+
 def _safe(text: str, maxlen: int = 200) -> str:
     """Truncate and strip control chars for display; escape Rich markup."""
     t = text[:maxlen].replace("\r", "").replace("\n", " ")
     # Escape Rich markup brackets
     t = t.replace("[", "\\[")
-    return t
+    return t + ("... (truncated)" if len(text) > maxlen else "")
 
 
 def _short_id(rid: str) -> str:
@@ -767,6 +784,8 @@ class HaltwireApp(App[None]):
         if self._layout is None:
             return
 
+        from sandbox.connector.audit import audit_error
+        failure = audit_error(self._layout.audit_dir)
         status_w = self.query_one("#header-status", Static)
         ai_w = self.query_one("#header-ai", Static)
 
@@ -780,11 +799,14 @@ class HaltwireApp(App[None]):
                 label = f" FROZEN ({kind}) " if kind else " FROZEN "
             except (OSError, ValueError):
                 label = " FROZEN "
-            status_w.update(label)
+            status_w.update(label + ("AUDIT ERROR " if failure else ""))
             status_w.set_classes("badge-frozen")
         elif taint_file.is_file():
-            status_w.update(" TAINTED ")
+            status_w.update(" TAINTED AUDIT ERROR " if failure else " TAINTED ")
             status_w.set_classes("badge-tainted")
+        elif failure:
+            status_w.update(" AUDIT ERROR ")
+            status_w.set_classes("badge-frozen")
         else:
             status_w.update(" PROTECTED ")
             status_w.set_classes("badge-protected")
@@ -951,11 +973,11 @@ class HaltwireApp(App[None]):
                 ai_flag = "AI!"
 
             table.add_row(
-                _short_id(rid),
+                _full_text(_short_id(rid)),
                 _age(ts),
-                tool,
-                cmd[:19] + ("..." if len(cmd) > 19 else ""),
-                reason,
+                _full_text(tool),
+                _full_text(cmd[:19] + ("..." if len(cmd) > 19 else "")),
+                _full_text(reason),
                 ai_flag,
                 key=rid,
             )
@@ -1006,22 +1028,35 @@ class HaltwireApp(App[None]):
         except Exception:
             pass
 
-        parts: list[str] = []
+        parts: list[Text] = []
 
         rid = rec.get("request_id", "?")
-        parts.append(f"[bold #0fbcf9]Request:[/] {rid}")
+        parts.append(Text("Request: ", "bold #0fbcf9").append(_full_text(rid)))
 
         # Command
         cmd = rec.get("command", rec.get("path", rec.get("url", "")))
-        parts.append(f"[bold]Command:[/]")
-        parts.append(f"[on #2d3436] {_safe(cmd, 300)} [/]")
+        folder = rec.get("exec_cwd") or rec.get("root")
+        if folder:
+            parts.append(Text("Working folder: ", "bold").append(_full_text(folder)))
+        parts.append(Text("Command:", "bold"))
+        parts.append(_full_text(cmd))
+        preview = rec.get("script_preview")
+        if isinstance(preview, dict):
+            parts.append(Text("Script preview:", "bold"))
+            if preview.get("shown"):
+                parts.append(_full_text(preview.get("text", "")))
+                if preview.get("truncated"):
+                    parts.append(Text("Preview truncated", "yellow"))
+            else:
+                parts.append(_full_text(f"Preview unavailable ({preview.get('why') or 'unknown'})", 220, "yellow"))
 
         # Why stopped
         triggers = rec.get("trigger", [])
         reason = rec.get("reason_code", "")
-        parts.append(f"[bold]Why stopped:[/] {_coloured_reason(reason)}")
+        parts.append(Text("Why stopped: ", "bold").append(
+            _full_text(reason, style=_REASON_COLOURS.get(reason.upper(), "yellow"))))
         if triggers:
-            parts.append(f"  Trigger: {', '.join(str(t) for t in triggers)}")
+            parts.append(_full_text(f"  Trigger: {', '.join(str(t) for t in triggers)}"))
 
         # Risk
         risk = rec.get("risk", {})
@@ -1029,32 +1064,32 @@ class HaltwireApp(App[None]):
             band = str(risk.get("band", "?")).upper()
             score = risk.get("score", "?")
             bc = _BAND_COLOURS.get(band, "white")
-            parts.append(f"  Risk: {score}/100 [{bc}]{band}[/{bc}]")
+            parts.append(_full_text(f"  Risk: {score}/100 ").append(_full_text(risk.get("band", "?"), style=bc)))
             if rec.get("requires_dual"):
-                parts.append("  [bold red]** DUAL CONTROL **[/]")
+                parts.append(Text("  ** DUAL CONTROL **", "bold red"))
             for f in sorted(risk.get("factors", []), key=lambda x: -abs(x.get("points", 0))):
                 sign = "+" if f.get("points", 0) >= 0 else ""
-                parts.append(f"    {sign}{f.get('points'):>3} {f.get('name', '')}")
-        parts.append("")
+                parts.append(_full_text(f"    {sign}{f.get('points'):>3} {f.get('name', '')}"))
+        parts.append(Text())
 
         # AI judge
         verdict = rec.get("ai_verdict", {})
         if isinstance(verdict, dict) and (verdict.get("flag") or verdict.get("reason")):
             conf = verdict.get("confidence", 0)
-            parts.append(f"[bold #a29bfe]AI Judge:[/] [#a29bfe]{_safe(verdict.get('reason', ''), 200)}[/]")
-            parts.append(f"  Confidence: {conf:.0%}")
+            parts.append(Text("AI Judge: ", "bold #a29bfe").append(_full_text(verdict.get("reason", ""), 200)))
+            parts.append(Text(f"  Confidence: {conf:.0%}"))
         elif rec.get("ai_reason"):
-            parts.append(f"[bold #a29bfe]AI Judge:[/] [#a29bfe]{_safe(str(rec['ai_reason']), 200)}[/]")
+            parts.append(Text("AI Judge: ", "bold #a29bfe").append(_full_text(rec["ai_reason"], 200)))
 
         # Explanation text (labelled as AI advisory per F3)
         explanation = _read_explanation(self._layout, rec)
         if explanation:
-            parts.append(f"[bold #a29bfe]AI analysis (advisory):[/]")
-            parts.append(f"[dim #a29bfe]{_safe(explanation, 400)}[/]")
+            parts.append(Text("AI analysis (advisory):", "bold #a29bfe"))
+            parts.append(_full_text(explanation, 400, "dim #a29bfe"))
 
         # Agent description
         if rec.get("described_as"):
-            parts.append(f"[bold]Agent says:[/] {_safe(rec['described_as'])}")
+            parts.append(Text("Agent says: ", "bold").append(_full_text(rec["described_as"], 200)))
 
         # Agent session info: type + first 8 chars of session id
         from sandbox.connector.memory import agent_session_of, session_refusal
@@ -1064,24 +1099,24 @@ class HaltwireApp(App[None]):
         agent_obj = rec.get("agent") or {}
         agent_type = str(ident.get("agent_type") or agent_obj.get("kind") or "")
         if agent_sid:
-            parts.append(f"[bold]Agent:[/] {agent_type} {agent_sid[:8]}")
+            parts.append(Text("Agent: ", "bold").append(_full_text(agent_type)).append(" ").append(_full_text(agent_sid, 8)))
         elif agent_type:
-            parts.append(f"[bold]Agent:[/] {agent_type}")
+            parts.append(Text("Agent: ", "bold").append(_full_text(agent_type)))
 
         # Session-approve eligibility
         refusal = session_refusal(rec)
         if refusal is None:
-            parts.append("[#00b894]Session approve (s): yes[/]")
+            parts.append(Text("Session approve (s): yes", "#00b894"))
         else:
-            parts.append(f"[#fdcb6e]Session approve (s): no -- {_safe(refusal, 80)}[/]")
+            parts.append(Text("Session approve (s): no -- ", "#fdcb6e").append(_full_text(refusal, 80)))
 
         # Action keys (prominent button-style)
-        parts.append(
+        parts.append(Text.from_markup(
             "[bold white on #0984e3] a [/] [bold]APPROVE[/]    "
             "[bold white on #00b894] s [/] [bold]SESSION[/]    "
             "[bold white on #d63031] d [/] [bold]DENY[/]"
-        )
-        detail.update("\n".join(parts))
+        ))
+        detail.update(Text("\n").join(parts))
 
     # --- event feed ---
 
@@ -1263,6 +1298,13 @@ class HaltwireApp(App[None]):
                 self.notify, "Oversight requires a reason. Use CLI.",
                 severity="warning",
             )
+        elif not _approval_succeeded(outcome):
+            result = outcome.get("result") or {}
+            why = outcome.get("reason") or (result.get("reason") or result.get("state")
+                                            if isinstance(result, dict) else None)
+            self.app.call_from_thread(
+                self.notify, f"Not approved: {why or status or 'unknown result'}", severity="error"
+            )
         else:
             ec = outcome.get("result", {}).get("exit_code", "?")
             self.app.call_from_thread(
@@ -1327,10 +1369,12 @@ class HaltwireApp(App[None]):
                 self.notify, "Oversight requires a reason. Use CLI.",
                 severity="warning",
             )
-        elif status != "executed":
+        elif not _approval_succeeded(outcome):
             # Refused by the broker, by a managed folder or by key enrolment:
             # nothing ran, so nothing is remembered.
-            why = outcome.get("reason") or outcome.get("result", {}).get("reason") or status
+            result = outcome.get("result") or {}
+            why = outcome.get("reason") or (result.get("reason") or result.get("state")
+                                            if isinstance(result, dict) else None) or status or "unknown result"
             self.app.call_from_thread(self.notify, f"Not approved: {why}", severity="error")
         else:
             # It ran: remember it, unless the reviewer was flagged for fatigue.

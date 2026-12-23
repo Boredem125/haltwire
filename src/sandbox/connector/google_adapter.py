@@ -221,7 +221,7 @@ def _antigravity(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         tool, tin = name, args
 
-    return {"tool_name": tool, "tool_input": tin, "cwd": cwd,
+    return {"tool_name": tool, "tool_input": tin, "cwd": cwd, "workspace": root,
             "session_id": str(payload.get("conversationId", "")),
             "agent_type": "antigravity-cli"}
 
@@ -268,7 +268,7 @@ def _gemini(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         tool, tin = name, args
 
-    return {"tool_name": tool, "tool_input": tin, "cwd": cwd,
+    return {"tool_name": tool, "tool_input": tin, "cwd": cwd, "workspace": root,
             "session_id": str(payload.get("session_id", "")),
             "agent_type": "gemini-cli"}
 
@@ -341,7 +341,10 @@ async def evaluate(raw: str) -> dict[str, Any]:
             return {"decision": "force_ask", "reason": CODE_EXEC_REASON}
         return _deny(CODE_EXEC_REASON)
 
-    layout = FolderLayout.discover(claude_payload["cwd"])
+    # Command Cwd/dir_path selects a directory, never a different policy.
+    layout = FolderLayout.discover(claude_payload["workspace"])
+    if layout is None:
+        layout = FolderLayout.discover(claude_payload["cwd"])
 
     # F10: typosquat check removed from here; the hook's pre_tool_use covers
     # all agents (Claude Code, Antigravity, Gemini CLI) uniformly.

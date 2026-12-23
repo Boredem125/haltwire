@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from urllib.parse import unquote
 
 from sandbox.connector import keyhome, shellwords
 
@@ -312,6 +313,25 @@ def _glob_reaches(rules: Rules, pattern: str, folder: str, base: str) -> str:
     return ""
 
 
+def _multiline_prose(value: str, base: str) -> bool:
+    """Only discount a multiline sentence when it cannot name an existing file."""
+    text = value.strip()
+    if "\n" not in text or not any(" " in line.strip() for line in text.splitlines()):
+        return False
+    path = keyhome.strip_device(os.path.expanduser(value))
+    if ".." in path.split("/") or keyhome.is_network_path(path) or any(c in path for c in "*?[]"):
+        return False
+    if os.name == "nt":  # newlines are illegal in Windows file names
+        return True
+    try:
+        os.stat(os.path.join(base, value), follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def argument_hit(tool_input: dict, globs: list[str], root: str, base: str) -> str:
     """The same for any argument of another tool that is a path."""
     rules = _rules(globs, root)
@@ -322,20 +342,28 @@ def argument_hit(tool_input: dict, globs: list[str], root: str, base: str) -> st
     try:
         while todo:
             v = todo.pop()
-            left -= 1
-            if left < 0:
-                return _TOO_MANY
             if isinstance(v, dict):
                 todo.extend(v.values())
             elif isinstance(v, (list, tuple)):
                 todo.extend(v)
-            elif isinstance(v, str) and v.strip() and len(v) <= 4096 and "\n" not in v:
-                text = v[7:] if v.lower().startswith("file://") else v
-                if "://" in text:
+            elif isinstance(v, str) and v.strip():
+                # Field names do not guarantee a tool treats this as prose.
+                text = v
+                if v.lower().startswith("file://"):
+                    text = unquote(v[7:])
+                elif re.match(r"^[A-Za-z][A-Za-z0-9+.\-]+://", v):
                     continue
+                left -= 1
+                if left < 0:
+                    return _TOO_MANY
                 # file:///C:/x leaves /C:/x
-                hit = rules.path(re.sub(r"^/(?=[A-Za-z]:)", "", text), base)
-                if hit:
+                text = re.sub(r"^/(?=[A-Za-z]:)", "", text)
+                if "\n" in text and text.strip() != text and "\n" not in text.strip():
+                    hit = rules.path(text.strip(), base)
+                    if hit:
+                        return hit
+                hit = rules.path(text, base)
+                if hit and not ("\n" in text and _multiline_prose(text, base)):
                     return hit
     except _TooMany:
         return _TOO_MANY

@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from sandbox.connector.layout import FolderLayout
+from sandbox.connector.layout import FolderLayout, resolve_cwd
 from sandbox.connector.policy import FolderPolicy, load_policy
 from sandbox.connector.queue import EscalationQueue
 
@@ -247,6 +247,11 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         layout.ensure_private_ignores()
     except OSError:
         return _pre_output("deny", "SANDBOX_PROTECT: cannot protect private runtime folders")
+    if not (layout.state_dir / "git-excludes-v1").is_file():
+        from sandbox.connector.install import ensure_runtime_excludes
+
+        sid = payload.get("session_id") if isinstance(payload, dict) else None
+        ensure_runtime_excludes(layout, session_id=str(sid or ""))
     problem = _input_problem(payload)
     if problem is not None:
         return _bad_input(layout, problem)
@@ -301,6 +306,12 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
     cwd = payload.get("cwd") or str(layout.root)
+    if tool_name in _SHELL_TOOLS:
+        try:
+            cwd = str(resolve_cwd(layout.root, payload.get("cwd", str(layout.root))))
+        except (OSError, ValueError, RuntimeError):
+            audit_cwd_refusal(layout, tool_name, tool_input.get("command", ""), cwd)
+            return _pre_output("deny", "INVALID_CWD: command folder unavailable")
     session = _read_session(layout)
     session_id = session.get("session_id", "")
 
@@ -1075,7 +1086,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     if result.trigger == "shell":
         return await _escalate_shell(
             result, tool_name, payload, layout, policy, session_id, identity,
-            money_floor_hit=money_floor_hit, canary_tainted=_canary_tainted,
+            cwd=cwd, money_floor_hit=money_floor_hit, canary_tainted=_canary_tainted,
             policy_info=policy_info, session_keys=session_keys,
         )
 
@@ -1438,6 +1449,14 @@ def _written_this_session(layout: FolderLayout, session_id: str, limit: int = 8)
         return []
 
 
+def audit_cwd_refusal(layout: FolderLayout, tool: str, command: str, cwd: str,
+                      reason_code: str = "INVALID_CWD") -> None:
+    _audit(layout, _read_session(layout).get("session_id", ""), {
+        "event": "denied", "tool": tool, "command": command, "cwd": cwd,
+        "reason_code": reason_code, "reason": "INVALID_CWD: unavailable or outside the broker's project",
+    })
+
+
 def _audit(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> None:
     """Best-effort audit append; never blocks the hook decision.
 
@@ -1473,6 +1492,7 @@ async def _escalate_shell(
     session_id: str,
     identity: Any = None,
     *,
+    cwd: str,
     money_floor_hit: bool = False,
     canary_tainted: bool = False,
     policy_info: dict[str, Any] | None = None,
@@ -1527,7 +1547,7 @@ async def _escalate_shell(
     from sandbox.connector.script_pin import resolve as _resolve_script
 
     _script_res = _resolve_script(
-        result.command, tool_name, str(layout.root), str(layout.root),
+        result.command, tool_name, cwd, str(layout.root),
         key_home=os.environ.get("SANDBOX_KEY_HOME", ""),
     )
 
@@ -1576,7 +1596,7 @@ async def _escalate_shell(
         "reason_code": result.reason_code,
         "kind": "command",
         "command": result.command,
-        "exec_cwd": str(layout.root),
+        "exec_cwd": cwd,
         "reason": _approver_reason(tool_input, result),
         "described_as": tool_input.get("description", ""),
         "actual_actions": actual_actions,
@@ -1624,10 +1644,15 @@ async def _escalate_shell(
         policy=policy, policy_info=policy_info or {}, layout=layout, session_id=session_id,
         payload=payload, result=result, identity=identity, money_floor_hit=money_floor_hit,
         canary_tainted=canary_tainted, governance_violations=bool(gov_violations),
-        actual_actions=actual_actions, session_keys=session_keys,
+        actual_actions=actual_actions, session_keys=session_keys, exec_cwd=cwd,
     )
     if native is not None:
         return native
+
+    if not Path(cwd).is_relative_to(layout.root):
+        audit_cwd_refusal(layout, tool_name, result.command, cwd, result.reason_code)
+        return _pre_output("deny", f"{result.reason_code}: approval required. The broker cannot run "
+                           "outside the project (INVALID_CWD). Return to the project and retry.")
 
     request_id = queue.submit(record)
     # In the chain (and alerted, if critical) as soon as it is raised, not
@@ -1789,6 +1814,7 @@ def _try_native_prompt(
     governance_violations: bool,
     actual_actions: list[dict[str, Any]] | None = None,
     session_keys: list[str] | None = None,
+    exec_cwd: str = "",
 ) -> dict[str, Any] | None:
     """The "ask" output if this hold may be answered in the Claude window, else None
     (the caller then keeps the normal hold)."""
@@ -1821,6 +1847,8 @@ def _try_native_prompt(
 
     # Claude already shows the command or URL next to this text.
     reason = f"haltwire [{result.reason_code}] {result.reason or 'this call needs your approval'}."
+    if exec_cwd:
+        reason += f" Working folder: {exec_cwd}."
     labels = "; ".join(a["label"] for a in actual_actions or [])
     if labels:
         reason += f" What it does: {labels}."
@@ -1917,9 +1945,12 @@ def _quiet_note(policy: FolderPolicy) -> str:
                    "$( ), avoids needless questions")
 
 
-def session_start_context(layout: FolderLayout) -> str:
+def session_start_context(layout: FolderLayout, session_id: str | None = None) -> str:
     """The paragraph injected at session start telling the agent about the sandbox."""
     layout.ensure_private_ignores()
+    from sandbox.connector.install import ensure_runtime_excludes
+
+    ensure_runtime_excludes(layout, session_id=session_id)
     policy = load_policy(layout.policy_file)
     t = policy.triggers
     return (

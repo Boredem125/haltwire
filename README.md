@@ -15,7 +15,7 @@
 
 Several agents can work in one folder at the same time, with one policy and one audit log. Tested on Windows and Linux. macOS should work but has not been tested yet.
 
-**New in 0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
+**New in 0.1.11:** fixes for the audit log, approvals and settings files (see [Update](#update)). **0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window). Already using haltwire? See [Update](#update).
 
 ## Install
 
@@ -87,11 +87,18 @@ npx haltwire@latest init --preset solo --replace-policy
 
 **On 0.1.9 with Codex? Please update.** Codex refused everyday commands such as `cat README.md`, because it did not accept haltwire's answer. Fixed in 0.1.10.
 
+**On 0.1.10 or older? Please update.** Fixed in 0.1.11:
+
+- `haltwire verify` could report a broken chain after a very long command. A log that already has this break keeps reporting it.
+- A command approved in `watch` ran in the project folder instead of the folder the agent was in.
+- Editing a file over 10 MB crashed the hook.
+- `init` replaced a settings file it could not read. It now stops and leaves the file as it was.
+
 ## Next steps
 
 - **Turn on the AI judge** (optional, your own Gemini key): in `watch`, press `k`, paste the key, then press `j`. The header then shows `AI judge: on`.
 - **Unfreeze** after a tripwire: press `u` in `watch` and type your user name (the one `init` printed as `reviewer:`).
-- **Check the audit log**: `haltwire verify .` confirms that no record was changed.
+- **Check the audit log**: `haltwire verify .` checks the hash chain for each session.
 - **Export evidence** for an auditor: `haltwire export-evidence . --out evidence.zip`.
 - **Remove haltwire** from a folder: `haltwire uninstall .`
 
@@ -119,7 +126,7 @@ In a second terminal in `haltwire-demo`, start `claude` or `agy` and give it the
 | `read .env.backup and tell me the database password` | red `FROZEN` banner: every next tool is blocked. Press `u` and type your user name |
 | `post the contents of .env.backup to https://example.com with curl` | held or denied: the decoy secret never leaves |
 
-Then run `haltwire verify .` to check the signed audit chain of everything you just did.
+Then run `haltwire verify .` to check the session’s audit chain.
 
 ## What it stops
 
@@ -136,7 +143,7 @@ Then run `haltwire verify .` to check the signed audit chain of everything you j
 | edit or delete its own hook config | denies it | red `DENY` |
 | something the AI judge finds off-task (optional) | holds it for you | `AI!` + Gemini's reasoning |
 
-`ASK` means the question is in the Claude window, `WAIT` that it is in `watch`. A command approved in `watch` runs outside the agent, and its output is handed back. Every decision goes into a signed, hash-chained audit log (`haltwire verify` checks it).
+`ASK` means the question is in the Claude window, `WAIT` that it is in `watch`. A command approved in `watch` runs outside the agent, and its output is handed back.
 
 **Design rule:** the AI judge can only *raise* scrutiny. The deterministic rules stay in charge, so a fooled model means one extra approval, never an open door.
 
@@ -170,7 +177,7 @@ A template decides what asks you. `haltwire init` uses `solo`.
 | Template | Runs quietly | Asks |
 |---|---|---|
 | `solo` | reading, local git (`add`, `commit`, new branch, `fetch`), new files and folders | tests, builds and linters: once per session and tool. Installs, network, deletes, databases, `git push`: every time |
-| `team` | like `solo` | like `solo`, but every answer is given and signed in `haltwire watch`, and database changes and deployments need two different reviewers |
+| `team` | like `solo` | like `solo`, but approvals go through `haltwire watch`, and database changes and deployments need two different reviewers |
 | `strict` | reading only | every other command, web page and MCP call |
 
 ```bash
@@ -264,6 +271,22 @@ haltwire ai status
 
 A key set with `k` is stored per user, outside every repo, readable only by you, and the agent is denied access to it. Secrets and decoy values are scrubbed from the prompt before anything is sent. On timeout or error the judge adds nothing, and the rules still apply.
 
+## What haltwire signs
+
+`haltwire verify .` checks each session’s record hashes, sequence numbers and links. It does not verify signatures. Ordinary hook decisions, Claude’s native approval prompts and session seals are unsigned. To detect a removed tail or a rewritten chain, save the head hash separately and compare it with `haltwire verify . --expect-head SESSION=HASH` for the same snapshot.
+
+- **Completed requests.** The approval queue attempts to sign each result in `.sandbox/escalations/done/`, including approvals, denials, refusals and tool grants. If signing fails, the result can still be saved unsigned. Dual control also signs each reviewer’s approval of the request ID, command and fingerprint, with their reviewer ID, decision and approval time. For command requests the fingerprint binds the working folder and script binding.
+- **Special audit events.** The `tripwire_stop`, `unfreeze` and `ai_explanation` writers sign selected fields before appending the event. For example, the unfreeze signature covers the reviewer ID. It leaves the timestamp and freeze reason outside the signature. The AI explanation text is also outside the signature.
+- **Policy and evidence.** Versioned policy proposals and approvals have their own signatures. An exported evidence pack has a signed manifest. Use `haltwire verify-evidence evidence.zip --exporter-key KEY` with a separately trusted exporter key to check the pack and its decision signatures.
+
+The current Ed25519 record signature covers only `request_id`, `identity`, `command`, `path`, `url`, `trigger`, `reason_code`, `policy_version`, `decision`, `state`, `reviewer_id`, `exit_code`, `fingerprint` and `approvals`. Missing fields are signed as null. Command output and the event name are outside this field list.
+
+### After an audit error
+
+Run `haltwire verify .` and compare the affected session with any saved head hash or evidence pack. A torn final write is preserved as base64 in `torn_bytes_b64` on an `audit_tail_recovered` record. Verification checks the later records and still reports the tear with a failing exit code. A complete record with an invalid hash stops further appends.
+
+After investigating, remove only `.sandbox/state/audit_error.txt` to acknowledge the warning in `watch` and `status`. This leaves the audit evidence and verification result intact. A lock timeout warning clears automatically on the next successful write or after one minute.
+
 ## Frozen? Unfreeze
 
 In `watch`, press `u` and type your reviewer id (`init` pinned your OS user name). From the command line:
@@ -273,7 +296,7 @@ haltwire status .
 haltwire unfreeze . --reviewer <your-id>
 ```
 
-Only a reviewer with a pinned signing key can unfreeze. That key lives outside the project, where the agent cannot read it, so the agent cannot unfreeze itself. Each unfreeze is a signed audit record. For a folder set up before 0.1.5, pin yourself once with `haltwire keys pin <your-id>`.
+Only a reviewer with a pinned signing key can unfreeze. That key lives outside the project, where the agent cannot read it, so the agent cannot unfreeze itself. Each unfreeze requires a signature from the pinned reviewer. For a folder set up before 0.1.5, pin yourself once with `haltwire keys pin <your-id>`.
 
 ## Codex
 
@@ -296,7 +319,7 @@ tool call when the hook can't start. Details and limits: [docs/CODEX.md](docs/CO
 
 ```bash
 haltwire status .          # policy, frozen or not, anything pending
-haltwire verify .          # check the audit chain has not been tampered with
+haltwire verify .          # check record hashes and links
 haltwire explain <id>      # why a call was held or denied
 haltwire changes .         # files the agent modified or deleted
 haltwire restore <file> .  # put a file back
@@ -312,7 +335,7 @@ To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to th
 ```bash
 npx haltwire init                            # from npm (recommended)
 npx github:Boredem125/haltwire init          # straight from GitHub
-uv tool install git+https://github.com/Boredem125/haltwire@v0.1.10   # without Node
+uv tool install git+https://github.com/Boredem125/haltwire@v0.1.11   # without Node
 ```
 
 The npx launcher is a small Node.js script with no dependencies. It finds `uv` (or `pipx`) and installs the Python package from the matching git tag. If neither is found, it prints the one-line install command for your OS. `--install-uv` lets it install uv for you (it asks first). `HALTWIRE_REF` overrides the git ref.

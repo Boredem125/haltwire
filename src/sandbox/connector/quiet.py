@@ -341,6 +341,19 @@ def _git_program(root: str) -> str | None:
     return None
 
 
+def git_probe(root: str, *args: str) -> list[str]:
+    """Command line for haltwire's read-only Git metadata queries."""
+    program = _git_program(root)
+    if program is None:
+        raise FileNotFoundError("No Git executable outside the project")
+    flags = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+    # config --list does not run hooks. It must report the original hooksPath
+    # and all fsmonitor entries so _runs_programs can still flag them.
+    if args[0] != "config":
+        flags.extend(["-c", f"core.hooksPath={os.devnull}"])
+    return [program, *flags, *args]
+
+
 def _runs_programs(root: str, *, add: bool = False) -> bool:
     """Whether `git add`, `commit` or `checkout -b` would start anything besides git: hooks, a
     clean filter, a file monitor. Asks git itself, because the settings can come from the
@@ -348,8 +361,7 @@ def _runs_programs(root: str, *, add: bool = False) -> bool:
 
     `git add` (*add*) runs only one kind of hook, post-index-change."""
     git_dir = Path(root, ".git")
-    program = _git_program(root)
-    if program is None or not git_dir.is_dir():
+    if not git_dir.is_dir():
         return True  # no git, or a worktree or submodule: its hooks live elsewhere
     try:
         hooks = git_dir / "hooks"
@@ -357,7 +369,7 @@ def _runs_programs(root: str, *, add: bool = False) -> bool:
                 f.name == "post-index-change" if add else not f.name.endswith(".sample")
                 for f in hooks.iterdir()):
             return True
-        done = subprocess.run([program, "config", "--null", "--list"], cwd=root, capture_output=True,  # noqa: S603
+        done = subprocess.run(git_probe(root, "config", "--null", "--list"), cwd=root, capture_output=True,
                               timeout=5, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return True
