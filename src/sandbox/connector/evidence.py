@@ -36,6 +36,7 @@ from typing import Any
 from nacl.signing import VerifyKey
 
 from sandbox.connector.layout import FolderLayout
+from sandbox.connector.queue import open_claims
 
 FORMAT = "sandbox-evidence/1"
 EXPORTER_KEY = "evidence-exporter"
@@ -723,7 +724,7 @@ def build_pack(layout: FolderLayout, since: float | None = None, until: float | 
         },
         "open_requests": {
             "pending": len(list(layout.pending_dir.glob("*.json"))) if layout.pending_dir.is_dir() else 0,
-            "claimed": len(list(layout.claimed_dir.glob("*.json"))) if layout.claimed_dir.is_dir() else 0,
+            "claimed": sum(1 for _ in open_claims(layout)),
         },
         "audit": {"sessions": len(chains), "records": sum(c["records"] for c in chains.values()),
                   "all_chains_valid": all(c["ok"] for c in chains.values()),

@@ -21,6 +21,7 @@ from packaging.utils import canonicalize_name
 # Direct runtime imports, including optional rendering and Windows support.
 # Resolve version constraints, markers, extras and transitive imports from METADATA.
 ROOTS = ("pydantic>=2.9", "structlog>=24.4", "rich", "attrs", "aiofiles>=24.1",
+         "pynacl>=1.5", "click>=8.1", "packaging>=24", "httpx>=0.27", "google-genai>=1",
          "colorama; sys_platform == 'win32'")
 
 

@@ -107,7 +107,7 @@ def system_folders() -> list[Path]:
     if sys.platform == "win32":
         base = _program_data() / "OpenAI"
         return [base, base / "Codex"]
-    return [Path("/etc/codex")]
+    return [Path("/private/etc/codex" if sys.platform == "darwin" else "/etc/codex")]
 
 
 def hooks_file() -> Path:

@@ -192,7 +192,21 @@ read_active() {
 saved_ok() {
     there "$here/runtime/$1/launcher.saved" || return 1
     check_chain "$here/runtime/$1/launcher.saved"
-    [ -f "$here/runtime/$1/launcher.saved" ] && grep -q '[^[:space:]]' "$here/runtime/$1/launcher.saved"
+    copy=$here/runtime/$1/launcher.saved
+    [ -f "$copy" ] && grep -q '[^[:space:]]' "$copy" || return 1
+    digest=$here/runtime/$1/launcher.sha256
+    if there "$digest"; then
+        check_chain "$digest"
+        expected=$(cat "$digest") || stop "Cannot read $digest."
+        if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum <"$copy") || stop "Cannot check $copy."
+        elif command -v shasum >/dev/null; then
+            actual=$(shasum -a 256 <"$copy") || stop "Cannot check $copy."
+        else
+            stop "No SHA-256 tool available to check $copy."
+        fi
+        [ "$expected" = "${actual%% *}" ] || stop "$copy does not match $digest. Cannot restore the launcher."
+    fi
 }
 
 launcher_ok() {
@@ -203,26 +217,31 @@ launcher_ok() {
 
 # --- changing files ---------------------------------------------------------------------
 
-# prepare FILE: write standard input to FILE.new. The replacing itself is a second step,
-# because the right side of a pipe can't stop the script.
+# Run the producer directly so a partial write never reaches put.
 prepare() {
-    rm -rf "$1.new"
-    cat >"$1.new" && chmod 644 "$1.new" && { [ -n "$test_root" ] || chown 0:0 "$1.new"; }
+    output=$1
+    shift
+    tmp=$(mktemp "$output.XXXXXXXX") || stop "$output could not be staged."
+    if "$@" >"$tmp" && chmod 644 "$tmp" && { [ -n "$test_root" ] || chown 0:0 "$tmp"; }; then
+        return
+    fi
+    rm -f "$tmp"
+    stop "$output could not be written."
 }
 
-# put FILE MESSAGE: replace FILE with FILE.new in one step.
+# put FILE MESSAGE: replace FILE with the prepared file in one step.
 put() {
-    if [ -s "$1.new" ] && mv -f "$1.new" "$1" 2>/dev/null; then
+    if [ -s "$tmp" ] && mv -f "$tmp" "$1" 2>/dev/null; then
         did "$2"
     else
-        rm -f "$1.new"
+        rm -f "$tmp"
         stop "$1 could not be replaced."
     fi
 }
 
 restore_launcher() {
     launcher_ok "$1" && return
-    prepare "$here/runtime/$1/launcher.py" <"$here/runtime/$1/launcher.saved"
+    prepare "$here/runtime/$1/launcher.py" cat "$here/runtime/$1/launcher.saved"
     put "$here/runtime/$1/launcher.py" "Restored the launcher of runtime $1."
 }
 
@@ -244,9 +263,15 @@ check_hook() {
 
 # switch_hook AGENT FILE: replace the runtime path, nothing else.
 switch_hook() {
-    from=$(printf '%s' "$here/runtime/$runtime/" | sed 's/[][\.*^$|]/\\&/g')
-    to=$(printf '%s' "$here/runtime/$target/" | sed 's/[\&|]/\\&/g')
-    sed "s|$from|$to|g" "$2" | prepare "$2"
+    from=$(sed 's/[][\\.*^$|]/\\&/g' <<EOF
+$here/runtime/$runtime/
+EOF
+    ) || stop "The old runtime path could not be prepared."
+    to=$(sed 's/[\\&|]/\\&/g' <<EOF
+$here/runtime/$target/
+EOF
+    ) || stop "The new runtime path could not be prepared."
+    prepare "$2" sed "s|$from|$to|g" "$2"
     put "$2" "$1 now uses runtime $target."
 }
 
@@ -305,17 +330,15 @@ repair() {
 
     [ -z "$saved" ] || restore_launcher "$runtime"
     if [ -n "$back" ]; then
-        printf '{\n  "format": 1,\n  "active": "%s",\n  "previous": ""\n}\n' "$back" |
-            prepare "$folder/active.json"
+        prepare "$folder/active.json" printf '{\n  "format": 1,\n  "active": "%s",\n  "previous": ""\n}\n' "$back"
         put "$folder/active.json" "Went back from version $from_version to version $back."
     elif [ "$target" != "$runtime" ]; then
         restore_launcher "$target"
         # install.json last: until then a second run finds the same work and finishes it.
         [ -z "$edit_claude" ] || switch_hook Claude "$claude_file"
         [ -z "$edit_codex" ] || switch_hook Codex "$codex_file"
-        printf '{\n  "format": 1,\n  "runtime": "%s",\n  "previous_runtime": "",\n  "claude_file": "%s",\n  "codex_file": "%s"\n}\n' \
-            "$target" "$claude_named" "$codex_named" |
-            prepare "$config"
+        prepare "$config" printf '{\n  "format": 1,\n  "runtime": "%s",\n  "previous_runtime": "",\n  "claude_file": "%s",\n  "codex_file": "%s"\n}\n' \
+            "$target" "$claude_named" "$codex_named"
         put "$config" "Went back from runtime $runtime to runtime $target."
     fi
     say ''
@@ -341,6 +364,32 @@ only_ours() {
         END { exit (foreign || !found) }'
 }
 
+# Only the five identical handlers in the layout written by the installer.
+claude_only_ours() {
+    HALTWIRE_ROOT="$here/runtime/" awk '
+        BEGIN { base = ENVIRON["HALTWIRE_ROOT"] }
+        {
+            sub(/^[ \t]+/, "")
+            if ($0 == "") exit 1
+            text = text $0
+            if ($0 ~ /^"command": "/) program = substr($0, 13, length($0)-14)
+            if (index($0, "/launcher.py\",")) launcher = substr($0, 2, length($0)-3)
+        }
+        END {
+            if (index(launcher, base) != 1) exit 1
+            runtime = substr(launcher, length(base)+1)
+            sub(/\/launcher\.py$/, "", runtime)
+            if (runtime !~ /^[A-Za-z0-9._-]+$/ || runtime == "." || runtime == "..") exit 1
+            if (program !~ /^\/[^"\\]*\/python[0-9.]*$/) exit 1
+            handler = "{\"type\": \"command\",\"onFailure\": \"block\",\"timeout\": 120,\"command\": \"" program "\",\"args\": [\"-I\",\"-S\",\"-B\",\"" launcher "\",\"claude\"]}"
+            split("SessionStart PreToolUse UserPromptSubmit PostToolUse PostToolUseFailure", events, " ")
+            expected = "{\"hooks\": {"
+            for (i = 1; i <= 5; i++)
+                expected = expected (i == 1 ? "" : ",") "\"" events[i] "\": [{\"hooks\": [" handler "]}]"
+            exit (text != expected "}}")
+        }' "$1"
+}
+
 uninstall() {
     installed=''
     if there "$here"; then
@@ -357,6 +406,11 @@ uninstall() {
     if there "$claude_file"; then
         check_chain "$claude_file"
         [ -f "$claude_file" ] || stop "$claude_file is not a file. Remove it by hand, then start this again."
+        if ! claude_only_ours "$claude_file"; then
+            say "$claude_file has settings haltwire cannot remove safely. Check these launcher lines:"
+            grep -nF 'launcher.py' "$claude_file" | cut -d: -f1
+            stop "Remove only the haltwire handlers that start $here/runtime/ from $claude_file by hand."
+        fi
         claude=yes
     fi
     codex=''

@@ -24,6 +24,7 @@ from sandbox.connector.hook_templates import (
     SESSIONSTART_STUB,
     USERPROMPTSUBMIT_STUB,
 )
+from sandbox.connector.json_cut import unique_object
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import default_policy, save_policy
 from sandbox.connector.quiet import _git_program, git_probe
@@ -116,7 +117,7 @@ def _read_settings(path: Path) -> dict[str, Any]:
     try:
         if path.is_symlink():
             raise ValueError("settings file is a symbolic link")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
         if path.name == ".mcp.json":
@@ -1119,6 +1120,8 @@ def uninstall_folder(root: str | Path, *, keep_data: bool = False, warn_fn=None)
 
 def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = None) -> Path:
     """Merge marker-tagged PreToolUse and PostToolUse entries into Claude Code settings."""
+    from sandbox.connector.project_hooks import keep_other_handlers
+
     target = None
     for rel in _SETTINGS_CANDIDATES:
         cand = layout.root / rel
@@ -1146,7 +1149,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
 
     # PreToolUse hook
     pre = hooks.setdefault("PreToolUse", [])
-    pre[:] = [h for h in pre if not h.get(_MARKER)]
+    pre[:] = keep_other_handlers("claude", pre)
     pre_entry = {
         _MARKER: True,
         "matcher": "*",
@@ -1157,7 +1160,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     # PostToolUse hook (M3)
     post_stub = layout.hooks_dir / "posttooluse.py"
     post = hooks.setdefault("PostToolUse", [])
-    post[:] = [h for h in post if not h.get(_MARKER)]
+    post[:] = keep_other_handlers("claude", post)
     post_entry = {
         _MARKER: True,
         "matcher": "*",
@@ -1168,7 +1171,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     # SessionStart hook (M4) — inject sandbox awareness into context.
     session_stub = layout.hooks_dir / "sessionstart.py"
     start = hooks.setdefault("SessionStart", [])
-    start[:] = [h for h in start if not h.get(_MARKER)]
+    start[:] = keep_other_handlers("claude", start)
     start_entry = {
         _MARKER: True,
         "matcher": "*",
@@ -1179,7 +1182,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     # UserPromptSubmit hook — saves latest user prompt to task.txt.
     prompt_stub = layout.hooks_dir / "userpromptsubmit.py"
     ups = hooks.setdefault("UserPromptSubmit", [])
-    ups[:] = [h for h in ups if not h.get(_MARKER)]
+    ups[:] = keep_other_handlers("claude", ups)
     ups_entry = {
         _MARKER: True,
         "matcher": "*",
@@ -1190,7 +1193,7 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     # PostToolUseFailure: the same stub, so a call that fails is scanned and
     # recorded like one that succeeds.
     ptuf = hooks.setdefault("PostToolUseFailure", [])
-    ptuf[:] = [h for h in ptuf if not h.get(_MARKER)]
+    ptuf[:] = keep_other_handlers("claude", ptuf)
     ptuf_entry = {
         _MARKER: True,
         "matcher": "*",

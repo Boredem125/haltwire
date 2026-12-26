@@ -37,7 +37,7 @@ import time
 from typing import Any, Callable
 
 from sandbox.connector.layout import FolderLayout
-from sandbox.connector.queue import EscalationQueue
+from sandbox.connector.queue import EscalationQueue, StillClaimed
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +131,8 @@ def _valid_for(approval: dict[str, Any], record: dict[str, Any], layout: FolderL
     return True
 
 
-async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reason: str = "") -> dict[str, Any]:
+async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reason: str = "",
+                  *, check: Callable[[dict[str, Any]], str] | None = None) -> dict[str, Any]:
     """Approve a pending request. Returns {"status": ...}:
 
     executed        it ran (or, for a tool_call, the grant was issued); "result" holds the done-record
@@ -142,11 +143,21 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     key_unavailable refused: the key home cannot be resolved or written, so nothing can be
                     signed and nothing runs (ADR 0007 1.3); "reason" says why
     managed_refused refused: managed workspace, local approve not allowed (S7, D6.3)
+    changed         refused by *check*, which gets the claimed record before anything is approved
+                    or run and returns why it is not the request the reviewer saw, or ""
 
     Approval fatigue (connector/oversight.py) only adds scrutiny: a flagged
     reviewer must give a reason, and their approval of an ordinary request
     makes it dual control. The outcome then carries an "oversight" entry.
     """
+    try:
+        return await _approve(layout, request_id, reviewer_id, reason, check)
+    except StillClaimed as exc:
+        return {"status": "refused", "reason": str(exc)}
+
+
+async def _approve(layout: FolderLayout, request_id: str, reviewer_id: str, reason: str,
+                   check: Callable[[dict[str, Any]], str] | None) -> dict[str, Any]:
     from sandbox.connector.broker import FolderBroker
 
     if getattr(layout, "git_problem", ""):
@@ -215,6 +226,9 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     rec = queue.claim(request_id, reviewer_id)
     if rec is None:
         return {"status": "not_pending"}
+    if check is not None and (fault := check(rec)):
+        queue.release(request_id, rec)
+        return {"status": "changed", "reason": fault}
     from sandbox.connector.sessions import recheck_request
     try:
         if rec.get("request_id") != request_id:
@@ -934,21 +948,10 @@ async def apply_external(
 
     # Deny needs only one valid signed decision (D6.5)
     if valid_denies:
-        claimed = queue.claim(request_id, valid_denies[0]["user_id"])
+        denier = valid_denies[0]["user_id"]
+        claimed = queue.claim(request_id, denier) or queue.claim(request_id, denier, old=True)
         if claimed is None:
-            # Try old pending dir
-            old_src = layout.base / "pending" / f"{request_id}.json"
-            if old_src.exists() and not old_src.is_symlink():
-                try:
-                    claimed_dir = layout.claimed_dir
-                    claimed_dir.mkdir(parents=True, exist_ok=True)
-                    dst = claimed_dir / f"{request_id}.json"
-                    os.rename(str(old_src), str(dst))
-                    claimed = json.loads(dst.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    return {"status": "not_pending"}
-            else:
-                return {"status": "not_pending"}
+            return {"status": "not_pending"}
         result = {
             "request_id": request_id,
             "decision": "deny",
@@ -1048,23 +1051,10 @@ async def apply_external(
                 "refusals": refusals}
 
     # NOW claim the pending record (try canonical dir first, then old dir)
-    claimed_rec = queue.claim(request_id, connector_reviewer_id)
+    claimed_rec = (queue.claim(request_id, connector_reviewer_id)
+                   or queue.claim(request_id, connector_reviewer_id, old=True))
     if claimed_rec is None:
-        # Try claiming from old pending dir
-        old_src = layout.base / "pending" / f"{request_id}.json"
-        if old_src.exists() and not old_src.is_symlink():
-            try:
-                claimed_dir = layout.claimed_dir
-                claimed_dir.mkdir(parents=True, exist_ok=True)
-                dst = claimed_dir / f"{request_id}.json"
-                os.rename(str(old_src), str(dst))
-                claimed_rec = json.loads(dst.read_text(encoding="utf-8"))
-                claimed_rec["reviewer_id"] = connector_reviewer_id
-                claimed_rec["claimed_at"] = time.time()
-            except (OSError, json.JSONDecodeError):
-                return {"status": "not_pending"}
-        else:
-            return {"status": "not_pending"}
+        return {"status": "not_pending"}
 
     # H1 C4: recompute fingerprint on the CLAIMED copy
     claimed_fp = _binding_fingerprint(claimed_rec)

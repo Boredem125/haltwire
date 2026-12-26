@@ -83,3 +83,26 @@ def test_sec25_guard_readonly_not_denied_by_propose_rule(layout, command):
 async def test_sec25_guard_command_substitution_denied_hook(layout):
     decision, reason = await _hook(layout, "echo $(sandbox policy propose x.json --proposer alice)")
     assert decision == "deny", (decision, reason)
+
+
+@pytest.mark.parametrize("command", [
+    "haltwire policy allow-shell x", "haltwire policy allow-host x.example", "haltwire policy forget",
+    "haltwire policy set-trigger shell allow", "sandbox policy baseline", "npx haltwire policy reject-change c --reason n",
+    "haltwire semantic disable", "haltwire semantic trust f", "haltwire semantic clear-taint",
+    "haltwire governance use g.json", "python -m sandbox.cli.main retention --apply",
+])
+def test_the_agent_cannot_change_its_own_checks_when_shell_commands_run_freely(layout, command):
+    from sandbox.connector import presets
+
+    policy = presets.build("solo")
+    policy.shell.allow_patterns, policy.triggers.shell = [".*"], "allow"
+    c = classify("Bash", {"command": command}, policy, layout, cwd=str(layout.root))
+    assert (c.verdict, c.reason_code) == ("deny", "APPROVER_CLI"), (command, c.verdict)
+
+
+@pytest.mark.parametrize("command", [
+    "haltwire semantic status", "haltwire governance list", "haltwire policy history", "haltwire policy diff a b",
+    "haltwire retention", "haltwire doctor",
+])
+def test_the_agent_may_ask_to_read_the_state(layout, command):
+    assert _classify(layout, command).verdict == "escalate"

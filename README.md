@@ -184,7 +184,13 @@ Automatic storage counts each stored copy once per project. The limits are 100 M
 | `j` | turn the AI judge on or off |
 | `r` / `?` / `q` | refresh / help / quit |
 
+If several questions wait, choose one first with the arrow keys or a click. A key pressed in the first half second after a question appears does not count, and an answer never goes to another question than the one on screen.
+
 `haltwire watch --plain` gives a plain-text view for terminals without full-screen support. `NO_COLOR` is respected.
+
+`haltwire watch --all` shows the open questions of every project you use, with frozen projects on top. Choose a question with the arrow keys or a click, then press `a`, `s` or `d`. If the question was answered elsewhere or changed after you saw it, nothing is sent. `--plain` and `--once` work too.
+
+`haltwire status` shows how often haltwire asked: questions per 100 actions of the last 7 days, counted from this project's audit log on this computer. An action is one tool call that haltwire checked. Under 20 actions it says there is too little data.
 
 ## Policy templates
 
@@ -335,6 +341,26 @@ trust step. `haltwire status .` shows which one is active.
 Holds for Codex are answered in `haltwire watch`. Before you remove haltwire,
 run `haltwire uninstall --codex-machine` as administrator: Codex stops every
 tool call when the hook can't start. Details and limits: [docs/CODEX.md](docs/CODEX.md).
+
+## Move a project to the machine-wide hook
+
+`haltwire init --global` (as administrator) installs one hook for all projects. It ends with a list of
+the projects that still have their own older hook. Run `haltwire init` in each of them, without
+administrator rights. haltwire first reads the complete machine-wide hook. Only if it is in order does it
+take its own entries out of `.claude/settings.local.json`, `.claude/settings.json` and
+`.codex/hooks.json`. Other hooks, settings, the policy, approvals and the audit log stay as they are.
+Do not edit settings files during the move.
+
+- If the machine-wide hook has any fault, the project hook stays and `init` says why.
+- Close all agent sessions in the project and its worktrees first. A session that was opened before the
+  machine-wide hook was installed may not have loaded it, and would run without any check. `init` shows
+  when the hook was installed and asks. Without a yes, both hooks stay.
+- If a settings file is in version control, `init` asks about it too, because other people may rely on
+  that hook.
+- `haltwire init --yes` answers both questions with yes. Use it only after closing the sessions. Without a
+  terminal it is the only way to remove the old hooks.
+- `haltwire uninstall --global` first names the projects that would be left without a hook. To protect
+  one again, run `haltwire init` in it afterwards.
 
 ## Check protection
 

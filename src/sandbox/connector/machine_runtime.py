@@ -235,6 +235,12 @@ def exercise(agent, root, python, folder):
         decision = info.get("permissionDecision")
         if "repair." in str(out) or (decision != "deny" if blocked else decision not in (None, "allow")):
             raise ValueError(f"{agent} check failed for {filename}")
+    result = run(hook_event_name="PreToolUse", tool_use_id="grant",
+                 tool_name="mcp__docs__list", tool_input={})
+    info = result["hookSpecificOutput"]
+    if (info.get("permissionDecision") != "deny"
+            or "retry exactly the same call" not in info.get("permissionDecisionReason", "")):
+        raise ValueError(f"{agent} grant lookup failed: {info}")
 
 
 @contextmanager
@@ -311,6 +317,7 @@ def build_root(parent, root, script):
         cm.check(path)
         if path.read_bytes() != script:
             raise ValueError(f"damaged {path}. Run {REPAIR} repair")
+    cm._write(root / "launcher.sha256", hashlib.sha256(script).hexdigest())
     exe = read_python(root)
     verify_python(exe)
     if not exe.is_relative_to(root) and exe != base_python():
@@ -342,13 +349,20 @@ def switch(agent, root, python, release, files):
         write_release(dest, files)
         cm._write(stage / "launcher.py", (root / "launcher.py").read_text("utf-8"))
         cm._write(stage / "active.json", new)
-        smoke(agent, stage, python)
+        from sandbox.connector.machine_install import dropin
+        users = {agent}
+        for other, hook in (("claude", dropin()), ("codex", cm.hooks_file())):
+            if other != agent and cm.exists(hook) and root.name in hook.read_text("utf-8-sig"):
+                users.add(other)
+        for user in sorted(users):
+            smoke(user, stage, python)
         if not cm.exists(target):
             dest.rename(target)
     old = pointer.read_text("utf-8") if previous else None
     cm._write(pointer, new)
     try:
-        smoke(agent, root, python)
+        for user in sorted(users):
+            smoke(user, root, python)
     except BaseException:
         if old is not None:
             cm._write(pointer, old)

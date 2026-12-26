@@ -4,6 +4,8 @@ Heavy imports stay inside command bodies per house convention.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import click
 
 
@@ -324,7 +326,7 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
 @click.option("--codex", is_flag=True, help="Print a Codex ~/.codex/config.toml snippet.")
 @click.option("--codex-hooks", is_flag=True, help="Write .codex/hooks.json so haltwire checks Codex's own tools.")
 @click.option("--global", "global_mode", is_flag=True, help="Manage hooks for the whole machine.")
-@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit --global to one agent.")
+@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit hook file changes to one agent. A shared runtime upgrade reaches both agents.")
 @click.option("--from-source", is_flag=True, help="Allow unverified haltwire source files.")
 @click.option("--claude-version", help="Claude X.Y.Z if installed metadata is unavailable.")
 @click.option("--codex-machine", is_flag=True,
@@ -340,12 +342,23 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
 @click.option("--versioning/--no-versioning", default=True,
               help="Record the policy as the first approved version (change control and drift detection).")
 @click.option("--no-canaries", is_flag=True, help="Skip planting canary tripwire files.")
+@click.option("--yes", is_flag=True, help="Close all agent sessions in this folder and its worktrees first. Then this "
+              "removes the old project hooks without a question, also from files in version control. "
+              "A session left open may run without any check.")
+@click.option("--adopt-main", is_flag=True,
+              help="In a Git worktree with its own policy: use the main project's policy from now on.")
 def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, preset: str | None, replace_policy: bool, auto_allow: bool, versioning: bool, no_canaries: bool,
-        global_mode: bool, only: str | None, from_source: bool, claude_version: str | None) -> None:
+        global_mode: bool, only: str | None, from_source: bool, claude_version: str | None, yes: bool,
+        adopt_main: bool) -> None:
     """Initialize the sandbox connector in a folder."""
     import shutil as _shutil
     from pathlib import Path as _Path
 
+    from sandbox.connector import worktree_adopt
+
+    if adopt_main:
+        worktree_adopt.run_alone(path)
+        return
     if codex_machine or global_mode:
         from sandbox.connector.machine_install import run
 
@@ -360,6 +373,10 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
     from sandbox.connector.install import InstallLayoutError, init_folder
     from sandbox.connector.layout import FolderLayout as _Layout
 
+    try:
+        worktree_adopt.finish_interrupted(_Path(path))
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
     had_policy = _Layout(path).policy_file.exists()
     if had_policy and preset and not replace_policy:
         raise click.ClickException(
@@ -394,8 +411,10 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
     except (RuntimeError, OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
+    from sandbox.connector.project_hooks import Move
+    move = Move(path, claude=claude, codex_hooks=codex_hooks)
     try:
-        result = init_folder(path, claude=claude, mcp=mcp, codex=codex, codex_hooks=codex_hooks, agy=agy, gemini=gemini, auto_allow=auto_allow, preset=chosen,
+        result = init_folder(path, claude=move.writes("claude"), mcp=mcp, codex=codex, codex_hooks=move.writes("codex"), agy=agy, gemini=gemini, auto_allow=auto_allow, preset=chosen,
                              no_canaries=no_canaries)
     except InstallLayoutError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -555,6 +574,10 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
                     click.echo(f"  note: {_warn}", err=True)
         except Exception:  # noqa: BLE001
             pass  # leave old flags; they will be carried again on next init
+    try:
+        move.finish(yes)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(f"The project's hooks could not be checked: {exc}. Run haltwire init again.") from exc
     click.echo(f"Sandbox connector initialized in {result['root']}")
     click.echo(f"  hook:     {result['stub']}")
     if result["settings"]:
@@ -888,6 +911,8 @@ def status_cmd(path: str, as_json: bool) -> None:
         click.echo(f"  WARNING: {len(damaged_records)} damaged worktree registration(s) skipped: "
                     + ", ".join(damaged_records))
         click.echo("  The list of affected folders may be incomplete.")
+    from sandbox.connector import question_rate
+    click.echo(f"Questions: {question_rate.line(layout, policy)}")
     click.echo(f"Pending:  {len(pending)}")
     # T9a: load decision state for per-request refusals
     ds_entries = {}
@@ -1072,29 +1097,25 @@ def _show_decisions_status(layout, pending: list) -> None:
                 click.echo(f"  Decisions: last response malformed: {_sanitize_display(code)}")
                 shown.add(line_key)
     # Show claimed records (T9A-6: E10 fix)
-    from sandbox.connector.queue import EscalationQueue
-    queue = EscalationQueue(layout)
-    claimed_dir = layout.claimed_dir
-    if claimed_dir.is_dir():
-        for f in claimed_dir.iterdir():
-            if not f.name.endswith(".json"):
-                continue
-            rid = f.stem
-            reason_text = ""
-            for key, entry in entries.items():
-                if isinstance(entry, dict) and f":{rid}:" in key and "apply_raised" in key:
-                    reason_text = _sanitize_display(entry.get("reason", ""))
-                    break
-            if reason_text and "inspect by hand" in reason_text.lower():
-                click.echo(f"  Decisions: {_sanitize_display(rid)} apply failed, "
-                           f"record is claimed; it will not run again, inspect by hand")
-            elif reason_text and "apply_raised" in reason_text.lower():
-                click.echo(f"  Decisions: {_sanitize_display(rid)} apply failed, "
-                           f"record is claimed; it will not run again, inspect by hand")
-            elif queue.status(rid) == "claimed":
-                # R2-12: a merely claimed record is in progress, not failed
-                click.echo(f"  Decisions: {_sanitize_display(rid)} is claimed, "
-                           f"approval in progress")
+    from sandbox.connector.queue import open_claims
+
+    for f in open_claims(layout):
+        rid = f.stem
+        reason_text = ""
+        for key, entry in entries.items():
+            if isinstance(entry, dict) and f":{rid}:" in key and "apply_raised" in key:
+                reason_text = _sanitize_display(entry.get("reason", ""))
+                break
+        if reason_text and "inspect by hand" in reason_text.lower():
+            click.echo(f"  Decisions: {_sanitize_display(rid)} apply failed, "
+                       f"record is claimed; it will not run again, inspect by hand")
+        elif reason_text and "apply_raised" in reason_text.lower():
+            click.echo(f"  Decisions: {_sanitize_display(rid)} apply failed, "
+                       f"record is claimed; it will not run again, inspect by hand")
+        else:
+            # R2-12: a merely claimed record is in progress, not failed
+            click.echo(f"  Decisions: {_sanitize_display(rid)} is claimed, "
+                       f"approval in progress")
     # Per-request refusals for pending requests are shown in the pending
     # section above; do not duplicate them here (T9A-6).
 
@@ -1266,7 +1287,9 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
     _display_local_script_panel(rec)
     _check_local_body_hash(rec)
 
-    outcome = asyncio.run(approve(layout, request_id, reviewer, reason))
+    from sandbox.connector import open_questions as oq
+
+    outcome = asyncio.run(approve(layout, request_id, reviewer, reason, check=oq.same_as(rec)))
     status = outcome["status"]
     if status == "refused":
         raise click.ClickException(outcome.get("reason") or outcome.get("result", {}).get("reason", "Refused"))
@@ -1292,10 +1315,12 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
         click.echo(f"Approval 1 of 2 recorded for {request_id} by {reviewer} (dual control{why}). "
                    "Nothing has run; a different reviewer must approve it too.")
         return
+    if status != "executed":
+        raise click.ClickException(oq.sentence(outcome)[0])
     if rec.get("reason_code") == "WORKSPACE_RUNNER" and remember != "once" and not rec.get("session_keys"):
         click.echo("Note: --remember does not apply to workspace code runners (ADR 0009); "
                    "this approval covers this one call only.")
-    elif status == "executed" and not rec.get("requires_dual") and not oversight:
+    elif not rec.get("requires_dual") and not oversight:
         from sandbox.connector.memory import remember_approved
         stored, msg = remember_approved(layout, rec, remember)
         if msg:
@@ -1343,12 +1368,16 @@ def deny_cmd(request_id: str, path: str, reason: str) -> None:
               help="Reviewer id recorded on decisions (default: $SANDBOX_REVIEWER or your OS user).")
 @click.option("--once", is_flag=True, help="Drain the current queue and exit (plain mode only).")
 @click.option("--plain", is_flag=True, help="Use the original text-only loop instead of the TUI dashboard.")
-def watch_cmd(path: str, reviewer: str | None, once: bool, plain: bool) -> None:
+@click.option("--all", "all_projects", is_flag=True, help="Show the open questions of every project you use.")
+def watch_cmd(path: str, reviewer: str | None, once: bool, plain: bool, all_projects: bool) -> None:
     """Interactively approve/deny escalations as they arrive.
 
     By default launches a Textual terminal dashboard.
     Use --plain for the original text loop (or when stdin is not a TTY).
     """
+    if all_projects:
+        from sandbox.cli.watch_all import run
+        return run(path, reviewer, once, plain)
     import sys
 
     # Auto-fallback to plain mode when not a TTY
@@ -1374,38 +1403,40 @@ def watch_cmd(path: str, reviewer: str | None, once: bool, plain: bool) -> None:
 
 def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
     """The original text-only watch loop (kept for --plain)."""
-    import asyncio
     import time
 
-    from sandbox.connector.broker import FolderBroker
-    from sandbox.connector.queue import EscalationQueue
+    from sandbox.cli.watch_all import _drop_typed_ahead
+    from sandbox.connector import open_questions as oq
 
     layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found. Run `sandbox init` first.")
         raise SystemExit(1)
 
-    from sandbox.connector.approval import approve, default_reviewer
+    from sandbox.connector.approval import default_reviewer
     from sandbox.connector.oversight import assess_fatigue, response_text
     from sandbox.connector.policy import load_policy
 
     reviewer = reviewer or default_reviewer()
-    queue = EscalationQueue(layout)
-    broker = FolderBroker(layout=layout)
+    project = oq.one_project(layout)
     seen_awaiting: set[str] = set()
+    damaged: set[str] = set()
     click.echo(f"Watching {layout.root} for escalations as {reviewer} (Ctrl-C to stop)...")
 
-    def handle(rec: dict) -> None:
-        rid = rec["request_id"]
+    def show(text: str) -> None:
+        click.echo(oq.clean(text))  # a request must not move the cursor or start a line
+
+    def handle(question: oq.Question) -> None:
+        rec, rid = question.record, question.request_id
         ident = rec.get("identity", {})
         risk = rec.get("risk", {})
         click.echo("\n" + "=" * 60)
-        click.echo(f"Request : {rid}")
+        show(f"Request : {rid}")
         if ident:
-            click.echo(f"Agent   : {ident.get('agent_type','?')}"
+            show(f"Agent   : {ident.get('agent_type','?')}"
                        f"({ident.get('model') or '?'})/{ident.get('user') or '?'}"
                        f"  trust={ident.get('trust_level','?')}")
-        click.echo(f"Trigger : {', '.join(rec.get('trigger', []))}"
+        show(f"Trigger : {', '.join(rec.get('trigger', []))}"
                    f"  [{rec.get('reason_code','')}]")
         if risk:
             band = risk.get("band", "?").upper()
@@ -1413,27 +1444,33 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
             dual = (f"  *** DUAL CONTROL: {len(approvals)}/2 approvals"
                     + (f" (by {', '.join(a['reviewer_id'] for a in approvals)})" if approvals else "")
                     + " ***") if rec.get("requires_dual") else ""
-            click.echo(f"Risk    : {risk.get('score','?')}/100 -> {band}{dual}")
-        click.echo(f"Command : {rec.get('command', '')}")
+            show(f"Risk    : {risk.get('score','?')}/100 -> {band}{dual}")
+        if rec.get("kind", "command") == "command":
+            show(f"Command : {rec.get('command', '')}")
+        else:
+            show(f"Wants to: {oq.wants(rec)}: {oq.subject(rec)}")
+            if rec.get("mode") == "write":
+                show(f"Content : {oq.content(rec)}")
         if rec.get("exec_cwd"):
-            click.echo(f"Folder  : {rec['exec_cwd']}")
-        click.echo(f"Agent says: {rec.get('described_as') or '(no description)'}")
+            show(f"Folder  : {rec['exec_cwd']}")
+        show(f"Agent says: {rec.get('described_as') or '(no description)'}")
         actions = rec.get("actual_actions") or []
         if actions:
-            click.echo("Actually: " + "; ".join(a["label"] for a in actions))
+            show("Actually: " + "; ".join(a["label"] for a in actions))
         click.echo(f"          (use `sandbox explain {rid}` for the full breakdown)")
         fatigue = assess_fatigue(layout, reviewer)
         if fatigue.fatigued:
             cfg = load_policy(layout.policy_file).oversight
             click.echo(f"WARNING : approval fatigue: {'; '.join(fatigue.reasons)}. "
                        f"Your approvals now need {response_text(cfg)}.")
+        _drop_typed_ahead()
         choice = click.prompt("[a]pprove / [d]eny / [s]kip", default="s").strip().lower()
         if choice == "a":
-            outcome = asyncio.run(approve(layout, rid, reviewer))
+            outcome = oq.approve(question, reviewer)
             if outcome["status"] == "reason_required":
                 note = click.prompt(f"  reason (at least {outcome['oversight']['min_reason_chars']} characters)",
                                     default="", show_default=False)
-                outcome = asyncio.run(approve(layout, rid, reviewer, note))
+                outcome = oq.approve(question, reviewer, note)
             status = outcome["status"]
             if status == "reason_required":
                 click.echo("  refused: reason too short; left pending")
@@ -1447,16 +1484,14 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
             elif status == "awaiting_second":
                 click.echo("  approval 1 of 2 recorded (dual control); waiting for a different reviewer")
                 seen_awaiting.add(rid)
-            else:
+            elif oq.ran(outcome):
                 click.echo(f"  approved — exit {outcome['result'].get('exit_code')}")
+            else:
+                show(f"  {oq.sentence(outcome)[0]}")
         elif choice == "d":
             note = click.prompt("  reason", default="denied by reviewer")
-            claimed = queue.claim(rid, reviewer)
-            if claimed is None:
-                click.echo("  (already taken)")
-                return
-            queue.finish(rid, FolderBroker.denial(claimed, reviewer, note))
-            click.echo("  denied")
+            outcome = oq.deny(question, reviewer, note)
+            show("  denied" if outcome["status"] == "denied" else f"  {oq.sentence(outcome)[0]}")
         else:
             click.echo("  skipped (left pending)")
 
@@ -1473,11 +1508,15 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
             if failure and failure != last_failure:
                 click.echo(f"AUDIT ERROR: {failure}. Records may be missing. Run haltwire verify.")
             last_failure = failure
-            for rec in queue.list_pending():
-                # Don't re-prompt this reviewer for a request only someone else can finish.
-                if rec["request_id"] in seen_awaiting:
-                    continue
-                handle(rec)
+            for item in oq.waiting(project):
+                if isinstance(item, str):
+                    if item not in damaged:
+                        show(item)
+                    damaged.add(item)
+                # Don't re-prompt this reviewer for a request only someone else can finish, nor for
+                # one that was answered while the question before it was on screen.
+                elif item.request_id not in seen_awaiting and item.path.exists():
+                    handle(item)
             if once:
                 break
             time.sleep(0.5)
@@ -1787,7 +1826,7 @@ def _show_coverage(folder) -> None:
 @click.option("--keep-data", is_flag=True, help="Leave .sandbox/ data in place (only remove hooks).")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.option("--global", "global_mode", is_flag=True, help="Manage hooks for the whole machine.")
-@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit --global to one agent.")
+@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit hook file changes to one agent. A shared runtime upgrade reaches both agents.")
 @click.option("--codex-machine", is_flag=True,
               help="Remove only the machine-wide Codex hook. Needs administrator rights.")
 def uninstall_cmd(path: str, keep_data: bool, yes: bool, codex_machine: bool,
@@ -1852,13 +1891,16 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
         raise SystemExit(1)
 
     # Snapshot all flags before the person confirms.
-    snap = freeze_snapshot(layout)
+    try:
+        snap = freeze_snapshot(layout)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(f"The freeze state can't be read. Nothing was changed. {exc}") from exc
 
-    if not snap.flags:
-        taint_file = layout.state_dir / "canary_taint.json"
-        if not taint_file.is_file():
-            click.echo("Workspace is not frozen / not quarantined, and has no canary taint.")
-            return
+    if snap.taint is not None:
+        click.echo(f"Reviewing canary taint {snap.taint_id} in {layout.root}")
+    elif not snap.flags:
+        click.echo("Workspace is not frozen / not quarantined, and has no canary taint.")
+        return
 
     if snap.flags and snap.group:
         for root in snap.affected:
@@ -1868,8 +1910,6 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
                         + ", ".join(snap.damaged_records))
             click.echo("  The list of affected folders may be incomplete.")
         click.confirm("Clear the freeze for this entire group?", default=False, abort=True)
-
-    taint_file = layout.state_dir / "canary_taint.json"
 
     # Load the quarantine reason from the first snapshot flag.
     qdata: dict = {}
@@ -1907,7 +1947,9 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
         "quarantine_reason": qdata.get("reason", ""),
         "quarantine_trip_kind": qdata.get("trip_kind", ""),
         "was_frozen": bool(snap.flags),
-        "cleared_canary_taint": taint_file.is_file(),
+        "cleared_canary_taint": False,
+        "state": "unfreeze_review",
+        "fingerprint": snap.taint_id,
         "unfrozen_at": __import__("time").time(),
     }
     try:
@@ -1938,7 +1980,11 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
     def _write_audit():
         audit.append(record)
 
-    result = freeze_clear(layout, snap, audit_fn=_write_audit)
+    from sandbox.connector.signing import audit_taint_clear
+    result = freeze_clear(layout, snap, audit_fn=_write_audit,
+                          taint_audit=lambda: audit_taint_clear(layout, reviewer, pinned, record, audit))
+    if result.outcome == FreezeClearResult.TAINT_CHANGED:
+        raise click.ClickException("Canary taint changed during review. It was not cleared. Review again.")
 
     if result.outcome == FreezeClearResult.MEMBERSHIP_CHANGED:
         raise click.ClickException("Group membership changed during review. Run unfreeze again.")
@@ -1946,7 +1992,8 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
         raise click.ClickException("Could not acquire the freeze lock. Try again.")
     if result.outcome == FreezeClearResult.NEW_FREEZE:
         audit.append({**record, "event": "unfreeze_failed", "outcome": "new_freeze"})
-        raise click.ClickException("A new freeze arrived during the clear. Run unfreeze again.")
+        raise click.ClickException("A new freeze arrived during the clear. Run unfreeze again. "
+                                   + ", ".join(result.failed_paths))
     if result.outcome == FreezeClearResult.FAILED:
         try:
             audit.append({**record, "event": "unfreeze_failed", "outcome": "could_not_clear",
@@ -2152,7 +2199,8 @@ def policy_approve_change(change_id: str, path: str, reviewer: str | None, reaso
 
     layout = _semantic_layout(path)
     reviewer = reviewer or default_reviewer()
-    out = pv.approve_change(layout, change_id, reviewer, reason)
+    with _policy_faults(layout, change_id):
+        out = pv.approve_change(layout, change_id, reviewer, reason)
     status = out["status"]
     if status == "applied":
         ch = out["change"]
@@ -2164,11 +2212,21 @@ def policy_approve_change(change_id: str, path: str, reviewer: str | None, reaso
                          "A different reviewer must approve it.",
         "stale": f"Refused: the approved policy changed since {change_id} was proposed. Propose it again.",
         "changed": f"Refused: the content no longer matches what was proposed in {change_id}.",
+        "busy": "Another policy change is being applied. Nothing was changed. Try again.",
         "not_open": f"No open change {change_id} (unknown, already decided, or its signature does not verify)."
                     + _did_you_mean(pv, layout, change_id),
     }
     click.echo(messages.get(status, status))
     raise SystemExit(1)
+
+
+@contextmanager
+def _policy_faults(layout, change_id: str):
+    try:
+        yield
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"The decision on {change_id} could not be recorded completely: {exc}\n"
+                                   f'See where it stands with: haltwire policy changes "{layout.root}" --all') from exc
 
 
 def _did_you_mean(pv, layout, change_id: str) -> str:
@@ -2187,7 +2245,9 @@ def policy_reject_change(change_id: str, path: str, reviewer: str | None, reason
     from sandbox.connector.approval import default_reviewer
 
     layout = _semantic_layout(path)
-    if not pv.reject_change(layout, change_id, reviewer or default_reviewer(), reason):
+    with _policy_faults(layout, change_id):
+        rejected = pv.reject_change(layout, change_id, reviewer or default_reviewer(), reason)
+    if not rejected:
         click.echo(f"No open change {change_id}.{_did_you_mean(pv, layout, change_id)}")
         raise SystemExit(1)
     click.echo(f"Rejected {change_id}.")
@@ -2204,7 +2264,13 @@ def policy_changes(path: str, show_all: bool) -> None:
 
     layout = _semantic_layout(path)
     changes = pv.list_changes(layout, None if show_all else "open")
+    unfinished = pv.unfinished_changes(layout)
+    for name in unfinished:
+        click.echo(f"[{name}] is not finished: a reviewer decides on it now, or its files are damaged. "
+                   "See haltwire policy history.")
     if not changes:
+        if unfinished:
+            return
         click.echo("No open policy changes." if not show_all else "No policy changes.")
         return
     for c in changes:

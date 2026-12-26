@@ -36,7 +36,8 @@ whose main project has no haltwire data gets isolated automatic `solo`
 state. A later session joins once the main project is known. An existing
 session retains its original policy source. A checkout with its own
 `.sandbox` requires review via `haltwire init`. After review it retains
-its own policy and reviewer keys.
+its own policy and reviewer keys, until a person runs
+`haltwire init --adopt-main` there.
 
 A `.sandbox` directory covers nested repositories and submodules below it.
 Only a verified linked worktree is a project boundary. A bare-repository
@@ -98,6 +99,10 @@ source and affected paths. Clearing a group freeze requires confirmation
 of the listed paths and a signed review. A change during confirmation
 requires a new review. Unfreeze clears the local flag in each member's
 state directory as well as the shared group flag and the legacy base flag.
+The review includes the initiating checkout's canary taint. A new or changed
+taint stays for another review. A signed receipt records a successful taint
+removal after every member has been checked.
+
 Freeze-generation files are never deleted by unfreeze, so scope() always
 detects that a freeze happened and old approvals never become valid again.
 
@@ -232,7 +237,9 @@ Restore searches the group's backup stores for the newest intact snapshot
 of that file in that checkout. Older snapshots without a checkout identity
 can restore files only in the checkout that stored them.
 
-Restore also checks the external stores of removed worktrees. If a store
+Restore also checks the external stores of removed worktrees. Reusing a
+worktree path keeps those stores searchable for backups of unchanged
+checkouts. They still count toward the automatic backup limit. If a store
 cannot be verified or read, or the removed worktree skipped the backup,
 restore names the worktree and warns that a newer backup may be missing.
 It continues with the other stores. An unreadable store or a skipped
@@ -255,10 +262,36 @@ root. When checking an approval, the main project as it is now must
 match the recorded identity and root. A replaced main project (different
 workspace ID or different root) refuses the approval.
 
-## Integration still pending
+## A reviewed worktree adopts the main policy
 
-Step 3 must add Codex `SessionStart` registration. Existing Codex machine
-hook users will need to rerun `haltwire init --codex-machine` after that change.
-Verify startup, resume, clear, compact, fork, `codex exec`, subagents and
-the desktop app live. Also verify Claude launch, restart and directory
-changes with the real host.
+Close the agents in the worktree and run `haltwire init --adopt-main` there.
+The command lists what changes, marks settings that get less strict and asks
+you to type `adopt`. From then on the worktree uses the policy and reviewers
+of the main project, also when they change later.
+
+- Approvals and remembered answers of the worktree end. Its old data is set
+  aside in the key home. `restore` still finds old file versions there. This
+  data doesn't count towards the 1 GiB limit for backups. Nothing deletes it.
+- A freeze or a taint of the worktree stays.
+- A session that was still open in the worktree is refused. Start a new one.
+- If the computer stops halfway, the worktree has its old policy or the main
+  one. The next session start or a second `haltwire init --adopt-main`
+  completes it.
+
+It is refused when the main project isn't reviewed, a registration is
+damaged, something is frozen, a question or policy change is open, an agent
+worked there in the past 10 minutes, or another reviewer would lose a say in
+a less strict policy. The message names the next command.
+
+It needs the machine-wide hook (`haltwire init --global`), because hooks in
+the worktree's own agent settings need the worktree's own `.sandbox`. Remove
+those with `haltwire uninstall --keep-data` first. Gemini and Antigravity
+have no machine-wide hook, so a worktree that uses them keeps its own policy.
+
+## Not tested with real agents yet
+
+The machine-wide hook delivers `SessionStart` for Claude Code and Codex. Users of
+the older Codex machine hook (0.1.8 to 0.1.12) need to run `haltwire init --global`
+as administrator once. Startup, resume, clear, compact, fork, `codex exec`,
+subagents and the desktop app still have to be checked live, and so do Claude's
+launch, restart and directory changes.

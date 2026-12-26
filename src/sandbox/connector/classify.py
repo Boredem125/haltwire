@@ -84,8 +84,16 @@ _AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
      "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt", "badge",
-     "init", "uninstall", "--preset", "--replace-policy", "--codex-machine"}
+     "init", "uninstall", "--preset", "--replace-policy", "--codex-machine", "--adopt-main"}
 )
+# Subcommands of a group that change a check or a review. SEC-25: `policy propose` is half of a
+# two-person change; the agent must not file it under a name of its choosing.
+_APPROVER_GROUPS = {
+    "policy": {"propose", "allow-shell", "allow-host", "set-trigger", "forget", "baseline", "reject-change"},
+    "semantic": {"enable", "disable", "trust", "untrust", "clear-taint"},
+    "governance": {"use"},
+    "retention": {"--apply"},
+}
 # `2>&1`, `>/dev/null`: redirects that do not write to a file.
 _BENIGN_REDIRECT_RE = re.compile(
     r"[012]?>>?&[012-](?![\w./\\~$-])|[012]?>>?\s*(?:/dev/null|nul|\$null)(?![\w./\-])", re.I
@@ -1313,7 +1321,7 @@ def _seg_approver(seg: shellwords.Segment) -> str | None:
             continue
         if not _is_sandbox_cli(raws, j):
             continue
-        seen_policy = False
+        groups: list[str] = []
         for rest in seg.words[j + 1:]:
             if rest.glob or rest.dyn:
                 return "unresolved argument"
@@ -1321,12 +1329,11 @@ def _seg_approver(seg: shellwords.Segment) -> str | None:
                 low = cand.casefold().split("=", 1)[0]
                 if low in _APPROVER_SUBCOMMANDS:
                     return low
-                # SEC-25: `policy propose` is half of a two-person change;
-                # the agent must not file it under a name of its choosing.
-                if low == "propose" and seen_policy:
-                    return "policy propose"
-                if low == "policy":
-                    seen_policy = True
+                for group in groups:
+                    if low in _APPROVER_GROUPS[group]:
+                        return f"{group} {low}"
+                if low in _APPROVER_GROUPS:
+                    groups.append(low)
     # C9 item 6: detect `python -c "import sandbox.cli..."` and similar forms
     # that bypass the binary detection above.
     for j in range(len(raws)):

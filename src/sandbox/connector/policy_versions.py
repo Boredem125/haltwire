@@ -95,8 +95,12 @@ def _atomic_write(layout: FolderLayout, dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     layout.tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp = layout.tmp_dir / f"{uuid.uuid4().hex}.tmp"
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def store(layout: FolderLayout, content: dict[str, Any]) -> str:
@@ -898,7 +902,7 @@ def verify_change(change: dict[str, Any]) -> bool:
 
 def _accept(layout: FolderLayout, kind: str, content: dict[str, Any], *, by: str, reason: str, how: str,
             change_id: str = "", approval: dict[str, Any] | None = None,
-            governance_sha: str | None = None) -> dict[str, Any]:
+            governance_sha: str | None = None, batch: list | None = None) -> dict[str, Any]:
     """Store *content* as the approved version of *kind* and log it."""
     from sandbox.connector.signing import sign_approval
     from sandbox.protocol.domains import POLICY_CHANGE
@@ -915,15 +919,38 @@ def _accept(layout: FolderLayout, kind: str, content: dict[str, Any], *, by: str
              "at": now, "reason": reason, "how": how, "change_id": change_id, "approval": approval}
     if governance_sha:
         entry["governance_sha256"] = governance_sha
-    with open(_log_file(layout), "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
-    head[kind] = sha
-    head["updated_at"] = now
-    _atomic_write(layout, _head_file(layout), json.dumps(head, indent=2).encode("utf-8"))
-    audit(layout, {"event": "policy_version_accepted", "kind": kind, "version": short(sha), "sha256": sha,
-                   "previous": short(previous), "by": by, "how": how, "change_id": change_id, "reason": reason})
-    _activity(layout, f"POLICY {kind} {short(previous) or 'none'} -> {short(sha)}  by {by} ({how})  {reason}")
+    if batch is not None:
+        batch.append(entry)
+    else:
+        _commit_versions(layout, [entry])
     return entry
+
+
+def _commit_versions(layout: FolderLayout, entries: list[dict]) -> None:
+    # Publish a policy and its attached governance version in one head update.
+    head = read_head(layout)
+    for entry in entries:
+        head[entry["kind"]] = entry["sha256"]
+    head["updated_at"] = entries[-1]["at"]
+    log = _log_file(layout)
+    offset = log.stat().st_size if log.exists() else 0
+    try:
+        with log.open("a", encoding="utf-8") as f:
+            for entry in entries:
+                f.write(json.dumps(entry) + "\n")
+        _atomic_write(layout, _head_file(layout), json.dumps(head, indent=2).encode("utf-8"))
+    except OSError:
+        if log.exists() and read_head(layout) != head:
+            with log.open("r+b") as f:
+                f.truncate(offset)
+        raise
+    for entry in entries:
+        kind, sha, previous = entry["kind"], entry["sha256"], entry["previous"]
+        by, how, reason = entry["by"], entry["how"], entry["reason"]
+        audit(layout, {"event": "policy_version_accepted", "kind": kind, "version": short(sha), "sha256": sha,
+                       "previous": short(previous), "by": by, "how": how, "change_id": entry["change_id"],
+                       "reason": reason})
+        _activity(layout, f"POLICY {kind} {short(previous) or 'none'} -> {short(sha)}  by {by} ({how})  {reason}")
 
 
 def baseline(layout: FolderLayout, reviewer: str, reason: str) -> list[dict[str, Any]]:
@@ -1018,9 +1045,70 @@ def _change_path(layout: FolderLayout, change_id: str) -> Path:
     return _changes_dir(layout) / f"{safe}.json"
 
 
-def _read_change_file(layout: FolderLayout, change_id: str) -> dict[str, Any] | None:
+def _committed(layout: FolderLayout, change: dict) -> dict | None:
+    # Follow the published history backwards. An append alone is not a commit.
+    from sandbox.connector.workspace import _present, _read
+
+    head = _head_file(layout)
+    current = json.loads(_read(head)).get(change["kind"]) if _present(head) else None
+    if not current:
+        return None
+    entries = [json.loads(line) for line in _read(_log_file(layout)).splitlines() if line.strip()]
+    for entry in reversed(entries):
+        if entry["kind"] != change["kind"] or entry["sha256"] != current:
+            continue
+        if entry["change_id"] == change["change_id"]:
+            if (entry["previous"] != change["base"] or current != change["new_sha256"]
+                    or entry.get("governance_sha256") != change.get("governance_sha256")
+                    or not verify_entry(entry)):
+                raise ValueError("Cannot verify the committed policy change")
+            return entry
+        current = entry["previous"]
+    return None
+
+
+def _recover_changes(layout: FolderLayout, claims: list[Path]) -> None:
+    from sandbox.connector.workspace import _present, _read, exclusive, put_back
+
+    if not claims:
+        return
+    locked = False
     try:
-        change = json.loads(_change_path(layout, change_id).read_text(encoding="utf-8"))
+        with exclusive(_changes_dir(layout) / "apply.lock", blocking=False):
+            locked = True
+            for claimed in claims:
+                path = claimed.with_suffix(".json")
+                if not _present(claimed) or _present(path):
+                    continue
+                try:
+                    change = json.loads(_read(claimed))
+                    if change.get("change_id") != claimed.stem or change.get("status") != "open":
+                        continue
+                    entry = _committed(layout, change)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue  # damaged: unfinished_changes() names it
+                if entry is None:
+                    put_back(claimed, path)
+                else:
+                    _finish_change(layout, change, claimed, entry)
+    except OSError:
+        if locked:
+            raise
+        # A reviewer is still working on it.
+
+
+def unfinished_changes(layout: FolderLayout) -> list[str]:
+    """Claimed changes without a result: a reviewer decides now, or their files are damaged."""
+    return sorted(p.stem for p in _changes_dir(layout).glob("*.claimed") if not p.with_suffix(".json").exists())
+
+
+def _read_change_file(layout: FolderLayout, change_id: str) -> dict[str, Any] | None:
+    path = _change_path(layout, change_id)
+    claimed = path.with_suffix(".claimed")
+    if claimed.exists():
+        _recover_changes(layout, [claimed])
+    try:
+        change = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return change if isinstance(change, dict) else None
@@ -1046,6 +1134,7 @@ def similar_change_id(layout: FolderLayout, change_id: str) -> str | None:
 
 def list_changes(layout: FolderLayout, status: str | None = None) -> list[dict[str, Any]]:
     d = _changes_dir(layout)
+    _recover_changes(layout, list(d.glob("*.claimed")))
     out = []
     for p in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:
@@ -1142,13 +1231,30 @@ def propose(layout: FolderLayout, kind: str, content: dict[str, Any], proposer: 
     return change
 
 
+def _take_change(layout: FolderLayout, change: dict[str, Any]) -> Path | None:
+    """Claim *change* for one reviewer. None if another one has it, or decided it after it was read."""
+    from sandbox.connector.workspace import put_back, take
+
+    path = _change_path(layout, change["change_id"])
+    claimed = path.with_suffix(".claimed")
+    if not take(path, claimed, path.with_name("claim.lock")):
+        return None
+    try:
+        if json.loads(claimed.read_text(encoding="utf-8")) == change:
+            return claimed
+    except (OSError, ValueError):
+        pass
+    put_back(claimed, path)
+    return None
+
+
 def approve_change(layout: FolderLayout, change_id: str, reviewer: str, reason: str = "") -> dict[str, Any]:
     """Apply a change request with a reviewer's signed approval.
 
-    Returns {"status": ...}: applied | not_open | same_reviewer | stale | changed | not_enrolled.
+    Returns {"status": ...}: applied | not_open | same_reviewer | stale | changed | not_enrolled | busy.
     """
-    from sandbox.connector.keyhome import NotEnrolledError
-    from sandbox.connector.signing import reviewer_public_key, sign_approval
+    from sandbox.connector.signing import reviewer_public_key
+    from sandbox.connector.workspace import exclusive, put_back
 
     path = _change_path(layout, change_id)
     change = load_change(layout, change_id)
@@ -1171,12 +1277,34 @@ def approve_change(layout: FolderLayout, change_id: str, reviewer: str, reason: 
         if sha256_of(gov_content) != gov_sha:
             return {"status": "changed"}  # the governance file changed after the proposal
 
-    # Claim it (one approver wins a race), then sign, apply, record.
-    claimed = path.with_suffix(".claimed")
+    # Readers may recover an abandoned claim only while holding this same lock.
+    locked = False
     try:
-        os.rename(path, claimed)
+        with exclusive(path.with_name("apply.lock")):
+            locked = True
+            claimed = _take_change(layout, change)
+            if claimed is None:
+                return {"status": "not_open"}
+            try:
+                if read_head(layout).get(kind) != change.get("base"):
+                    return {"status": "stale"}
+                return _apply_change(layout, change, claimed, content, gov_content, reviewer, reason)
+            finally:
+                if claimed.exists() and not path.exists() and _committed(layout, change) is None:
+                    put_back(claimed, path)
     except OSError:
-        return {"status": "not_open"}
+        if locked:
+            raise
+        return {"status": "busy"}
+
+
+def _apply_change(layout: FolderLayout, change: dict[str, Any], claimed: Path, content: dict[str, Any],
+                  gov_content: dict[str, Any] | None, reviewer: str, reason: str) -> dict[str, Any]:
+    """Sign, apply and record a claimed change, one at a time per folder."""
+    from sandbox.connector.keyhome import NotEnrolledError
+    from sandbox.connector.signing import sign_approval
+
+    change_id, kind, gov_sha = change["change_id"], change["kind"], change.get("governance_sha256")
     now = time.time()
     # ADR 0007 2.4: sign_approval -> _pin_and_audit raises NotEnrolledError under
     # keys.enrol: explicit for an unpinned reviewer.  Release the claim on failure.
@@ -1187,26 +1315,42 @@ def approve_change(layout: FolderLayout, change_id: str, reviewer: str, reason: 
                                  _approval_subject(change_id, kind, change.get("base"), change["new_sha256"], gov_sha), now,
                                  tag=_PC_TAG)
     except NotEnrolledError as exc:
-        try:
-            os.rename(claimed, path)
-        except OSError:
-            pass
         return {"status": "not_enrolled", "reason": str(exc)}
-    if kind == FOLDER:
-        save_policy(FolderPolicy.model_validate(content), layout.policy_file)
-    else:
-        target = governance_path(layout, change.get("governance_path") or _approved_governance_ref(layout))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
     why = reason or change["reason"]
+    batch = []
     entry = _accept(layout, kind, content, by=reviewer, reason=why, how="change", change_id=change_id,
-                    approval=approval, governance_sha=gov_sha)
+                    approval=approval, governance_sha=gov_sha, batch=batch)
+    entry["approval_reason"] = reason
     if gov_content is not None:
         _accept(layout, GOVERNANCE, gov_content, by=reviewer, reason=why, how="change",
-                change_id=f"{change_id}-governance")
-    change.update({"status": "approved", "approval": approval, "approved_by": reviewer,
-                   "approved_at": now, "approval_reason": reason})
-    _atomic_write(layout, path, json.dumps(change, indent=2).encode("utf-8"))
+                change_id=f"{change_id}-governance", batch=batch)
+    target = (layout.policy_file if kind == FOLDER else
+              governance_path(layout, change.get("governance_path") or _approved_governance_ref(layout)))
+    before = target.read_bytes() if target.exists() else None
+    try:
+        if kind == FOLDER:
+            save_policy(FolderPolicy.model_validate(content), target)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
+        _commit_versions(layout, batch)
+    except Exception:
+        if _committed(layout, change) is None:
+            if before is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_bytes(before)
+        raise
+    return _finish_change(layout, change, claimed, entry)
+
+
+def _finish_change(layout: FolderLayout, change: dict, claimed: Path, entry: dict) -> dict:
+    """Publish the receipt, including when a reader finishes an interrupted approval."""
+    change_id, kind = change["change_id"], change["kind"]
+    approval, reviewer = entry["approval"], entry["by"]
+    change.update(status="approved", approval=approval, approved_by=reviewer,
+                  approved_at=approval["approved_at"], approval_reason=entry.get("approval_reason", entry["reason"]))
+    _atomic_write(layout, claimed.with_suffix(".json"), json.dumps(change, indent=2).encode("utf-8"))
     try:
         claimed.unlink()
     except OSError:
@@ -1227,6 +1371,7 @@ def approve_change(layout: FolderLayout, change_id: str, reviewer: str, reason: 
             pass
     if kind == FOLDER and "shell.allow_runners" in (change.get("loosens") or []):
         # ADR 0009: opting in to workspace code runners is always an alert.
+        content = load_object(layout, entry["sha256"]) or {}
         record = {"event": "runners_allowed", "change_id": change_id, "version": entry["version"],
                   "proposer": change["proposer"], "reviewer": reviewer, "reason_code": "WORKSPACE_RUNNER",
                   "runners": list((content.get("shell") or {}).get("allow_runners") or []),
@@ -1247,10 +1392,25 @@ def reject_change(layout: FolderLayout, change_id: str, reviewer: str, reason: s
     change = load_change(layout, change_id)
     if change is None or change.get("status") != "open":
         return False
+    from sandbox.connector.workspace import exclusive, put_back
+
     change_id = change["change_id"]
-    change.update({"status": "rejected", "rejected_by": reviewer, "rejected_at": time.time(),
-                   "rejection_reason": reason})
-    _atomic_write(layout, _change_path(layout, change_id), json.dumps(change, indent=2).encode("utf-8"))
+    path = _change_path(layout, change_id)
+    with exclusive(path.with_name("apply.lock")):
+        claimed = _take_change(layout, change)
+        if claimed is None:
+            return False
+        change.update({"status": "rejected", "rejected_by": reviewer, "rejected_at": time.time(),
+                       "rejection_reason": reason})
+        try:
+            _atomic_write(layout, path, json.dumps(change, indent=2).encode("utf-8"))
+        except Exception:
+            put_back(claimed, path)
+            raise
+        try:
+            claimed.unlink()
+        except OSError:
+            pass
     audit(layout, {"event": "policy_change_rejected", "change_id": change_id, "reviewer": reviewer,
                    "reason": reason})
     return True

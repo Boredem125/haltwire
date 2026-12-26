@@ -8,6 +8,7 @@ is read by the installer and by :func:`verify`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -106,7 +107,18 @@ def verify(agent: str) -> list[str]:
         if entry in (None, "legacy"):
             return []
         root, folder, exe = _runtime(agent, entry)
-        if (root / "launcher.py").read_bytes() != (root / "launcher.saved").read_bytes():
+        marker = root / "launcher.sha256"
+        if cm.exists(marker):
+            cm.check(marker)
+            expected = marker.read_text("ascii")
+            if not re.fullmatch("[0-9a-f]{64}", expected):
+                return [f"damaged {marker}"]
+            for name in ("launcher.py", "launcher.saved"):
+                path = root / name
+                cm.check(path)
+                if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                    return [f"damaged {path}"]
+        elif (root / "launcher.py").read_bytes() != (root / "launcher.saved").read_bytes():
             return [f"damaged {root / 'launcher.py'}"]
         for path in rt.tree(folder):
             cm.check(path)

@@ -2,29 +2,29 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from sandbox.connector import open_questions as oq
 from sandbox.tui.app import HaltwireApp
 
 
-@pytest.mark.parametrize("status", ["refused", "managed_refused", "not_enrolled", "unexpected", "",
-                                    "approved", "executed"])
+def notification(outcome, verdict="approve"):
+    """What the dashboard says about this outcome: (text, did the answer count)."""
+    app, question = Mock(), Mock(request_id="12345678", record={"kind": "command"})
+    with patch.object(oq, "open_layout"), patch("sandbox.connector.memory.session_refusal", return_value=None), \
+            patch("sandbox.connector.approval.approve", AsyncMock(return_value=outcome)):
+        HaltwireApp._send.__wrapped__(app, question, verdict)
+    return app.call_from_thread.call_args_list[0].args[1:]
+
+
+@pytest.mark.parametrize("status", ["refused", "managed_refused", "not_enrolled", "unexpected", "", "executed"])
 def test_approval_notification(status):
-    app = Mock()
-    with patch("sandbox.connector.approval.approve", AsyncMock(return_value={"status": status})):
-        HaltwireApp._do_approve.__wrapped__(app, "12345678")
-    notification = app.app.call_from_thread.call_args_list[0]
-    success = status in ("approved", "executed")
-    assert notification.args[1].startswith("Approved ") == success
-    assert notification.kwargs["severity"] == ("information" if success else "error")
+    text, good = notification({"status": status, "result": {}})
+    assert text.startswith("12345678: Approved") == good == (status == "executed")
 
 
-@pytest.mark.parametrize("method", ["_do_approve", "_do_session_approve"])
-def test_failed_broker_result_is_error(method):
-    app = Mock()
-    response = {"status": "executed", "result": {"state": "failed"}}
-    with patch("sandbox.connector.approval.approve", AsyncMock(return_value=response)):
-        args = [{}] if method == "_do_session_approve" else []
-        getattr(HaltwireApp, method).__wrapped__(app, "12345678", *args)
-    assert app.app.call_from_thread.call_args_list[0].kwargs["severity"] == "error"
+@pytest.mark.parametrize("verdict", ["approve", "session"])
+def test_failed_broker_result_is_error(verdict):
+    text, good = notification({"status": "executed", "result": {"state": "failed"}}, verdict)
+    assert not good and "failed" in text
 
 
 async def test_scrollable_details(tmp_path):

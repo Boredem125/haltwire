@@ -295,7 +295,7 @@ class TestTuiApp:
             table = app.query_one("#escalation-table")
             assert table.row_count == 1
             await pilot.press("down")
-            await pilot.pause()
+            await pilot.pause(0.6)  # a key right after the question appears does not count
             await pilot.press("d")
             await pilot.pause(delay=0.5)
 

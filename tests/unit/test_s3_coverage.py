@@ -223,7 +223,7 @@ def test_a_new_machine_hook_needs_no_setup(place):
     assert {report["agents"][a]["status"] for a in ("Claude", "Codex")} == {"protected"}
     assert not (place.project / ".sandbox").exists()
     root, = (rt.home() / "runtime").iterdir()
-    assert place.started.count(rt.read_python(root)) == 6  # start, refused, allowed for each agent
+    assert place.started.count(rt.read_python(root)) == 8  # start, refusal, read and grant lookup per agent
 
 
 def test_a_machine_hook_that_answers_wrongly_is_not_covered(place, monkeypatch):

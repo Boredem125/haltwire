@@ -3,8 +3,7 @@
 The connector is N processes (hook subprocess, MCP server, approver terminal,
 maybe a dashboard). No in-memory dict can coordinate them, so the folder is
 the source of truth. Atomicity comes from NTFS-atomic ``os.replace`` (write to
-``tmp/`` then move into place) and ``os.rename`` for claiming (the OS lets
-exactly one caller win the rename race — no locks needed).
+``tmp/`` then move into place) and ``workspace.take`` for claiming.
 
 Request lifecycle:  pending/  --claim-->  claimed/  --finish-->  done/ (+ out/)
 """
@@ -38,6 +37,27 @@ def _require_id(request_id: object) -> str:
     return request_id  # type: ignore[return-value]
 
 
+class StillClaimed(OSError):
+    """A request could not be returned to pending. Nothing ran, but nobody can answer it now."""
+
+
+def open_claims(layout: FolderLayout):
+    """A completed decision can outlive a failed unlink of its claim."""
+    from sandbox.connector.signing import verify_record
+    from sandbox.connector.workspace import _read
+
+    for path in layout.claimed_dir.glob("*.json"):
+        try:
+            done = json.loads(_read(layout.done_dir / path.name))
+            if (isinstance(done, dict) and done.get("request_id") == path.stem
+                    and done.get("decision") in ("approved", "denied", "deny", "refused")
+                    and verify_record(done)):
+                continue
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+        yield path
+
+
 class EscalationQueue:
     def __init__(self, layout: FolderLayout) -> None:
         self._layout = layout
@@ -46,8 +66,12 @@ class EscalationQueue:
     # --- writing ---------------------------------------------------------
     def _atomic_write(self, dest: Path, obj: dict[str, Any]) -> None:
         tmp = self._layout.tmp_dir / f"{uuid.uuid4().hex}.tmp"
-        tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, dest)  # atomic on the same volume
+        try:
+            tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, dest)  # atomic on the same volume
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def submit(self, record: dict[str, Any]) -> str:
         call = getattr(self._layout, "hook_call", None)
@@ -168,29 +192,50 @@ class EscalationQueue:
         return "unknown"
 
     # --- claiming / finishing -------------------------------------------
-    def claim(self, request_id: str, reviewer_id: str) -> dict[str, Any] | None:
-        """Atomically move pending -> claimed. None if we lost the race."""
+    def claim(self, request_id: str, reviewer_id: str, *, old: bool = False) -> dict[str, Any] | None:
+        """Atomically move pending -> claimed. None if we lost the race, or if the request can't be
+        read or marked: then it is pending again, unchanged. *old* takes it from the folder that
+        earlier versions used."""
+        from sandbox.connector.workspace import put_back, take
+
         if not valid_request_id(request_id):
             return None
-        src = self._layout.pending_dir / f"{request_id}.json"
-        dst = self._layout.claimed_dir / f"{request_id}.json"
-        try:
-            os.rename(src, dst)  # raises if another approver already took it
-        except OSError:
+        name = f"{request_id}.json"
+        src = (self._layout.base / "pending" if old else self._layout.pending_dir) / name
+        dst = self._layout.claimed_dir / name
+        if not take(src, dst, self._layout.escalations_dir / "claim.lock"):
             return None
-        rec = self._read(dst) or {}
-        rec["reviewer_id"] = reviewer_id
-        rec["claimed_at"] = time.time()
-        self._atomic_write(dst, rec)
-        return rec
+        try:
+            if (self._layout.done_dir / name).exists():
+                raise ValueError("a copy of this request was answered already")
+            rec = json.loads(dst.read_text(encoding="utf-8"))
+            rec.update(reviewer_id=reviewer_id, claimed_at=time.time())
+            self._atomic_write(dst, rec)
+            return rec
+        except (OSError, ValueError, AttributeError, RecursionError):
+            put_back(dst, src)
+            return None
 
     def release(self, request_id: str, record: dict[str, Any]) -> None:
         """Put a claimed request back in pending/ (dual control: after the first
         of two approvals), with its updated record."""
         _require_id(request_id)
         record = {k: v for k, v in record.items() if k not in ("reviewer_id", "claimed_at")}
-        self._atomic_write(self._layout.claimed_dir / f"{request_id}.json", record)
-        os.replace(self._layout.claimed_dir / f"{request_id}.json", self._layout.pending_dir / f"{request_id}.json")
+        claimed = self._layout.claimed_dir / f"{request_id}.json"
+        pending = self._layout.pending_dir / claimed.name
+        written = False
+        for attempt in range(20):
+            try:
+                if not written:
+                    self._atomic_write(claimed, record)
+                    written = True
+                os.replace(claimed, pending)
+                return
+            except OSError as exc:
+                if attempt == 19:
+                    raise StillClaimed(f"Request {request_id} is still claimed. "
+                                       f"Could not return it to pending: {exc}") from exc
+                time.sleep(0.05)
 
     def finish(self, request_id: str, result: dict[str, Any]) -> None:
         """Write the terminal done-record (+ human-readable out/ text).
@@ -215,14 +260,14 @@ class EscalationQueue:
                     from sandbox.connector.exfil_scan import scan_text as _scan
                     _hit = _scan(_raw[:256*1024], _canaries)
                     if _hit is not None:
-                        _tf = self._layout.state_dir / "canary_taint.json"
-                        _tf.write_text(_json.dumps({
+                        from sandbox.connector.worktrees import write_taint
+                        write_taint(self._layout, {
                             "ts": time.time(),
                             "canary_name": _hit.get("canary_name", "unknown"),
                             "encoding": _hit.get("encoding", "unknown"),
                             "tool": result.get("tool_name", ""),
                             "source": "broker_output",
-                        }), encoding="utf-8")
+                        })
         except Exception:  # noqa: BLE001 — never break the approval loop
             pass
         # Secrets in the output are replaced before anything is written, so the

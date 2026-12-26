@@ -223,9 +223,11 @@ def write_hooks_json(root: Path) -> Path:
 
     existing: dict[str, Any] = {}
     if hooks_file.exists():
+        from sandbox.connector.json_cut import unique_object
+
         raw = hooks_file.read_text(encoding="utf-8")
         try:
-            existing = json.loads(raw)
+            existing = json.loads(raw, object_pairs_hook=unique_object)
         except (json.JSONDecodeError, ValueError) as exc:
             raise HooksJsonParseError(
                 f"cannot parse existing {hooks_file}: {exc}. "
@@ -246,8 +248,9 @@ def write_hooks_json(root: Path) -> Path:
     if not isinstance(pre_tool_groups, list):
         pre_tool_groups = []
 
-    # Remove any existing haltwire entry (recognised by command signature)
-    pre_tool_groups = [g for g in pre_tool_groups if not _is_haltwire_group(g)]
+    from sandbox.connector.project_hooks import keep_other_handlers
+
+    pre_tool_groups = keep_other_handlers("codex", pre_tool_groups)
 
     pre_tool_groups.append(_haltwire_matcher_group(root))
     hooks["PreToolUse"] = pre_tool_groups

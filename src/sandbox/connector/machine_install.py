@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -155,7 +157,66 @@ def record(agent, root, path):
     cm._write(file, json.dumps(data, indent=2))
 
 
+def _hold(path):
+    """A descriptor of the lock file, or None while another installation holds it."""
+    if os.name == "nt":
+        import ctypes as c
+        import msvcrt
+        from ctypes import wintypes as w
+
+        create = c.WinDLL("kernel32", use_last_error=True).CreateFileW
+        create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+        create.restype = w.HANDLE
+        # Shared with nobody, and Windows deletes it with the last handle, also after a crash.
+        # GENERIC_WRITE, OPEN_ALWAYS, DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+        handle = create(str(path), 0x40000000, 0, None, 4, 0x04200000, None)
+        if handle != w.HANDLE(-1).value:
+            return msvcrt.open_osfhandle(handle, 0)
+        if c.get_last_error() == 32:  # sharing violation
+            return None
+        raise c.WinError(c.get_last_error())
+    import fcntl
+
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.samestat(os.fstat(fd), os.stat(path, follow_symlinks=False)):
+            return fd
+    except (BlockingIOError, FileNotFoundError):
+        pass  # held, or removed by its last holder a moment ago
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+@contextmanager
+def machine_lock():
+    """One installation or removal at a time, for the whole computer.
+
+    The file is next to the installation folder, so it outlives a removal. Only administrators
+    can open it: an ordinary program can't hold the lock and block an upgrade or a removal."""
+    path = rt.home().with_name(rt.home().name + "-install.lock")
+    until = time.monotonic() + 2
+    while (fd := _hold(path)) is None:
+        if time.monotonic() >= until:
+            raise cm.MachineInstallError("Machine installation is busy. Try again in a few seconds.")
+        time.sleep(.05)
+    try:
+        yield
+    finally:
+        if os.name != "nt":
+            path.unlink(missing_ok=True)
+        os.close(fd)
+
+
+@machine_lock()
 def install_agent(agent, from_source, report):
+    return _install_agent(agent, from_source, report)
+
+
+def _install_agent(agent, from_source, report):
     cm._require_admin()
     root, entry = rt.prepare(agent, from_source, report)
     if agent == "claude":
@@ -175,7 +236,12 @@ def install_agent(agent, from_source, report):
     return path
 
 
+@machine_lock()
 def remove_agent(agent):
+    return _remove_agent(agent)
+
+
+def _remove_agent(agent):
     cm._require_admin()
     if agent == "codex":
         found = cm.remove()
@@ -215,6 +281,20 @@ def clean():
 def run(install, only, from_source=False, override=None):
     import click
 
+    if not cm.is_admin():
+        return _run(install, only, from_source, override)
+    try:
+        with machine_lock():
+            return _run(install, only, from_source, override)
+    except (cm.MachineInstallError, OSError) as exc:
+        raise click.ClickException(f"Cannot lock the machine installation. {exc}") from exc
+
+
+def _run(install, only, from_source, override):
+    import click
+
+    from sandbox.connector import project_hooks
+
     agents = (only,) if only else AGENTS
     action = "init" if install else "uninstall"
     if override and not VERSION.fullmatch(override):
@@ -252,15 +332,17 @@ def run(install, only, from_source=False, override=None):
     elif install and ready:
         click.echo("Only elevate a trusted installation. Anyone who could modify it could "
                    "also change the files and hashes being copied.")
+    if not install:
+        project_hooks.warn_unprotected(agents)
     for agent in ready:
         try:
             if not admin:
                 results[agent] = "administrator rights required"
             elif install:
-                path = install_agent(agent, from_source, click.echo)
+                path = _install_agent(agent, from_source, click.echo)
                 results[agent] = f"installed {path}" + (" (no trust step)" if agent == "codex" else "")
             else:
-                results[agent] = "removed" if remove_agent(agent) else "absent"
+                results[agent] = "removed" if _remove_agent(agent) else "absent"
         except Exception as exc:
             failed = True
             results[agent] = f"failed: {exc}"
@@ -271,5 +353,7 @@ def run(install, only, from_source=False, override=None):
         click.echo("Each user can show the status line badge, without administrator rights: haltwire badge on")
     elif claude in ("removed", "absent"):
         click.echo("Each user who turned the status line badge on should run: haltwire badge off")
+    if install:
+        project_hooks.list_old()
     if failed:
         raise click.exceptions.Exit(1)

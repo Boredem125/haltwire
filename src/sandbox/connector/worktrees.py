@@ -259,6 +259,43 @@ def _registry() -> Path | None:
     return home / "worktrees" if home else None
 
 
+def _tree_base(entry: dict) -> Path:
+    """Where a joined worktree without its own .sandbox keeps its data."""
+    return storage(Path(entry["root"])) / "automatic" / entry["tree"] / ".sandbox"
+
+
+def _waiting(root: Path, entry: dict) -> Path | None:
+    """Old data of an adopted worktree (worktree_adopt.py) that is still in the checkout.
+
+    The registration names it before the switch. The rename of .sandbox is the switch."""
+    name = entry.get("adopting")
+    if not name or _present(root / ".sandbox"):
+        return None
+    if not isinstance(name, str) or not re.fullmatch("[0-9a-f]{64}", name):
+        raise WorkspaceError("Damaged worktree registration. Run haltwire init in that worktree to repair it.")
+    return root / PRESERVING / name
+
+
+def only_waiting(root: Path, entry: dict) -> bool:
+    """True when .haltwire-preserving holds nothing but that old data."""
+    waiting = _waiting(root, entry)
+    return waiting is not None and {p.name for p in waiting.parent.iterdir()} <= {waiting.name}
+
+
+def _moved(layout: FolderLayout) -> FolderLayout:
+    """The data in use now, for a caller that opened the worktree before the switch."""
+    if getattr(layout, "external", True) or _present(layout.base):
+        return layout
+    registry = _registry()
+    path = registry / (_identity(layout.root) + ".json") if registry else None
+    if path is None or not _present(path):
+        return layout
+    entry = _read_registration(path)
+    if entry.get("former") != str(layout.base):
+        return layout
+    return FolderLayout(layout.root, base=_tree_base(entry))
+
+
 def _entry(layout: FolderLayout) -> dict | None:
     registry = _registry()
     if registry is None or not _present(registry):
@@ -268,7 +305,10 @@ def _entry(layout: FolderLayout) -> dict | None:
     if not _present(path):
         return None
     entry = _read_registration(path)
-    if entry["root"] != str(layout.root) or entry["base"] != str(layout.base):
+    bases = [entry["base"]]
+    if _waiting(layout.root, entry):  # switched, the record follows at the next session start
+        bases.append(str(_tree_base(entry)))
+    if entry["root"] != str(layout.root) or str(layout.base) not in bases:
         raise WorkspaceError("Stale worktree registration. Check the project folder.")
     return entry
 
@@ -278,6 +318,7 @@ def family(layout: FolderLayout) -> Path | None:
     home = keyhome.key_home_root()
     if not home or not _present(home / "families"):
         return None
+    layout = _moved(layout)
     entry = _entry(layout)
     if entry and not entry["joined"]:
         return None
@@ -310,6 +351,10 @@ def roots(layout: FolderLayout, *, report_damaged: list | None = None,
             damaged.append(record.name)
             continue  # damaged records for other projects cannot block ours
         if member.get("main") != str(main) or not member.get("joined"):
+            continue
+        if member.get("archive"):  # data set aside by worktree_adopt.py, never a checkout
+            if report_stale is not None:
+                report_stale.append(member)
             continue
         try:
             root = Path(member["root"])
@@ -360,9 +405,22 @@ def _join(layout: FolderLayout, tree: Tree, main: FolderLayout | None, create: b
             raise WorkspaceError("Stale Git worktree registration.")
         if check_fn is not None:
             check_fn(old)
+        waiting = _waiting(layout.root, old) if same and layout.external else None
+        if waiting is not None and create:
+            from sandbox.connector.worktree_adopt import finish
+            if finish(layout, waiting):
+                waiting = None
+            old["base"] = ""  # publish the record again, and any freeze that was carried
+        elif waiting is not None and old["base"] != str(layout.base):
+            layout.git_problem = ("The switch to the main project's policy was interrupted. "
+                                  "Run haltwire init --adopt-main in this worktree to finish it.")
         joined = main is not None and (create or reviewed or old.get("joined"))
         entry = dict(root=str(layout.root), base=str(layout.base), main=str(tree.main),
                      tree=tree.identity, slot=tree.slot, joined=bool(joined))
+        if same and "former" in old and (old["base"] == entry["base"] or layout.external):
+            entry["former"] = old["former"]
+            if "adopting" in old and (waiting is not None or not layout.external):
+                entry["adopting"] = old["adopting"]
         if create and not same and layout.external:
             for record in registry.glob("*.json"):
                 try:
@@ -402,6 +460,12 @@ def _join(layout: FolderLayout, tree: Tree, main: FolderLayout | None, create: b
                 if not _present(info):
                     write_json(info, binding)
         if (create or reviewed) and entry != old:
+            if (old.get("joined") and not same and re.fullmatch("[0-9a-f]{64}", old["tree"])
+                    and Path(old["base"]) == _tree_base(old) and _present(Path(old["base"]))):
+                # Keep the old store searchable before reusing its path registration.
+                wsid = _read(Path(old["base"]) / "workspace_id")
+                write_json(registry / (old["tree"] + ".json"),
+                           dict(old, slot="", archive=old["tree"], workspace=wsid, retired=True))
             write_json(path, entry)
             # Keep both copies until readers can discover the group from
             # either checkout, even if publication is interrupted.
@@ -467,12 +531,29 @@ def freeze(layout: FolderLayout, incident: dict) -> None:
     flag at all could be written."""
     incident["generation"] = uuid.uuid4().hex
     wrote_any = False
+    # The worktree can adopt the main policy while this runs. Its data is then
+    # elsewhere, but the group stays the same.
+    known = None
+    try:
+        layout = _moved(layout)
+        known = family(layout)
+    except (OSError, WorkspaceError, ValueError, RuntimeError):
+        pass
+
+    def group_now():
+        try:
+            return family(layout) or known
+        except (OSError, WorkspaceError, ValueError, RuntimeError):
+            if known is None:
+                raise
+            return known
 
     # 1. Local flag first -- state_dir/quarantine.json.  This never touches
     #    the registry, the group directory or the lock.
     try:
         local_flag = layout.state_dir / "quarantine.json"
-        local_flag.parent.mkdir(parents=True, exist_ok=True)
+        # Never bring back a .sandbox that was moved away: it would be unreviewed.
+        local_flag.parent.mkdir(parents=known is None, exist_ok=True)
         write_json(local_flag, incident)
         wrote_any = True
     except OSError:
@@ -494,7 +575,7 @@ def freeze(layout: FolderLayout, incident: dict) -> None:
 
     # 2. Group flag without the lock (best-effort immediate publish).
     try:
-        group = family(layout)
+        group = group_now()
         if group:
             write_json(group / "quarantine.json", incident)
             write_json(group / "freeze-generation", {"id": incident["generation"]})
@@ -506,7 +587,7 @@ def freeze(layout: FolderLayout, incident: dict) -> None:
     try:
         with freeze_lock(layout):
             try:
-                group = family(layout)
+                group = group_now()
                 if group:
                     write_json(group / "quarantine.json", incident)
                     write_json(group / "freeze-generation",
@@ -617,13 +698,51 @@ class FreezeSnapshot:
     flags: list  # [(Path, bytes), ...]  — flag path and its content
     group: Path | None
     affected: list  # root paths (strings) of group members
-    damaged_records: list  # registration file names that couldn't be read
+    damaged_records: list
+    taint: bytes | None = None
+    bases: tuple = ()
+
+    @property
+    def taint_id(self):
+        return hashlib.sha256(self.taint).hexdigest() if self.taint is not None else ""
+
+
+def write_taint(layout, data):
+    with exclusive(layout.state_dir / "taint.lock"):
+        write_json(layout.state_dir / "canary_taint.json", data)
+
+
+def _taint(layout):
+    path = layout.state_dir / "canary_taint.json"
+    if _present(path):
+        _plain(path)
+        return path.read_bytes()
+    return None
+
+
+def _members(layout, affected, group):
+    if group is None:
+        return [layout]
+    main = Path(_read_group_main(group / "main.json")["root"])
+    members = []
+    for name in affected:
+        root = Path(name)
+        if root == main:
+            member = main_layout(root)
+            if member is None:
+                raise WorkspaceError(f"Missing main project storage for {root}")
+        else:
+            entry = _read_registration(_registry() / (_identity(root) + ".json"))
+            member = _moved(FolderLayout(root, base=entry["base"]))
+        members.append(member)
+    return members
 
 
 class FreezeClearResult:
     """Result of freeze_clear."""
     CLEARED = "cleared"
     NEW_FREEZE = "new_freeze"
+    TAINT_CHANGED = "taint_changed"
     MEMBERSHIP_CHANGED = "membership_changed"
     FAILED = "failed"
     LOCK_TIMEOUT = "lock_timeout"
@@ -656,44 +775,14 @@ def freeze_snapshot(layout: FolderLayout) -> FreezeSnapshot:
     except (OSError, WorkspaceError, ValueError, RuntimeError):
         pass
 
-    _QNAME = "quarantine.json"
-    _QNAME_ASIDE = "quarantine.json" + _ASIDE_SUFFIX
-    _TSNAME = "tripwire_stop"
-    _TSNAME_ASIDE = "tripwire_stop" + _ASIDE_SUFFIX
-
     if group:
-        snap(group / _QNAME)
-        snap(group / _QNAME_ASIDE)
+        for path in _group_flag_paths(group):
+            snap(path)
 
-    # Snap local flags for every member root.
-    registry_dir = _registry()
-    for root_path in affected:
-        rp = Path(root_path)
-        for name in (_QNAME, _QNAME_ASIDE):
-            snap(rp / ".sandbox" / "state" / name)
-        snap(rp / ".sandbox" / _TSNAME)
-        snap(rp / ".sandbox" / _TSNAME_ASIDE)
-        # Also check the base from the registration (may differ from .sandbox).
-        if registry_dir is not None:
-            reg_file = registry_dir / (_identity(rp) + ".json")
-            try:
-                reg_file.lstat()
-                entry = _read_registration(reg_file)
-                base = Path(entry["base"])
-                for name in (_QNAME, _QNAME_ASIDE):
-                    snap(base / "state" / name)
-                snap(base / _TSNAME)
-                snap(base / _TSNAME_ASIDE)
-            except FileNotFoundError:
-                pass
-            except Exception:  # noqa: BLE001
-                damaged_records.append(reg_file.name)
-
-    # Also snap the layout's own state_dir and base flags.
-    for name in (_QNAME, _QNAME_ASIDE):
-        snap(layout.state_dir / name)
-    snap(layout.base / _TSNAME)
-    snap(layout.base / _TSNAME_ASIDE)
+    members = _members(layout, affected, group)
+    for member in members:
+        for path in _flag_paths(member.base):
+            snap(path)
 
     # Deduplicate by path (keep first seen bytes).
     seen: dict[Path, bytes] = {}
@@ -704,11 +793,12 @@ def freeze_snapshot(layout: FolderLayout) -> FreezeSnapshot:
             unique.append((p, b))
 
     return FreezeSnapshot(flags=unique, group=group, affected=affected,
-                          damaged_records=damaged_records)
+                          damaged_records=damaged_records, taint=_taint(layout),
+                          bases=tuple(m.base for m in members))
 
 
 def freeze_clear(layout: FolderLayout, snapshot: FreezeSnapshot,
-                  audit_fn=None) -> FreezeClearResult:
+                  audit_fn=None, taint_audit=None) -> FreezeClearResult:
     """Clear exactly the flags in *snapshot* under the membership lock.
 
     *audit_fn*, if given, is called under the lock after the membership and
@@ -788,35 +878,22 @@ def freeze_clear(layout: FolderLayout, snapshot: FreezeSnapshot,
             if sorted(current_affected) != sorted(snapshot.affected):
                 return FreezeClearResult(FreezeClearResult.MEMBERSHIP_CHANGED)
 
+            try:
+                group = family(layout)
+                members = _members(layout, current_affected, group)
+            except (OSError, RuntimeError, ValueError):
+                return FreezeClearResult(FreezeClearResult.FAILED, current_affected)
+            if group != snapshot.group or tuple(m.base for m in members) != snapshot.bases:
+                return FreezeClearResult(FreezeClearResult.MEMBERSHIP_CHANGED)
             snapped_paths = {p for p, _ in snapshot.flags}
-            registry_dir = _registry()
-            for root_path in current_affected:
-                rp = Path(root_path)
-                for chk in _flag_paths(rp / ".sandbox"):
-                    if chk not in snapped_paths:
-                        try:
-                            chk.lstat()
-                            new_freeze_found = True
-                        except FileNotFoundError:
-                            pass
-                if registry_dir is not None:
-                    rfile = registry_dir / (_identity(rp) + ".json")
-                    try:
-                        rfile.lstat()
-                        rentry = _read_registration(rfile)
-                        rbase = Path(rentry["base"])
-                        for chk2 in _flag_paths(rbase):
-                            if chk2 not in snapped_paths:
-                                try:
-                                    chk2.lstat()
-                                    new_freeze_found = True
-                                except FileNotFoundError:
-                                    pass
-                    except (FileNotFoundError, OSError, WorkspaceError):
-                        pass
-
-            if new_freeze_found:
-                return FreezeClearResult(FreezeClearResult.NEW_FREEZE)
+            checks = [p for member in members for p in _flag_paths(member.base)]
+            if group:
+                checks.extend(_group_flag_paths(group))
+            if any(_present(p) for p in checks if p not in snapped_paths):
+                return FreezeClearResult(FreezeClearResult.NEW_FREEZE,
+                                         [str(m.root) for m in members if freeze_state(m) != "clear"])
+            if _taint(layout) != snapshot.taint:
+                return FreezeClearResult(FreezeClearResult.TAINT_CHANGED)
 
             # Audit record goes here: after checks pass, before removal.
             # An audit failure means nothing is removed and the message names
@@ -838,16 +915,15 @@ def freeze_clear(layout: FolderLayout, snapshot: FreezeSnapshot,
                 _clear_flag(flag_path, expected_bytes)
 
             if new_freeze_found:
-                return FreezeClearResult(FreezeClearResult.NEW_FREEZE)
+                return FreezeClearResult(FreezeClearResult.NEW_FREEZE,
+                                         [str(m.root) for m in members if freeze_state(m) != "clear"])
 
             for flag_path, expected_bytes in group_entries:
                 _clear_flag(flag_path, expected_bytes)
 
-            taint_file = layout.state_dir / "canary_taint.json"
-            taint_file.unlink(missing_ok=True)
-
             if new_freeze_found:
-                return FreezeClearResult(FreezeClearResult.NEW_FREEZE)
+                return FreezeClearResult(FreezeClearResult.NEW_FREEZE,
+                                         [str(m.root) for m in members if freeze_state(m) != "clear"])
 
             # Check failed_paths before freeze_state: if flags could not be
             # deleted, freeze_state will return non-clear because the aside
@@ -856,10 +932,22 @@ def freeze_clear(layout: FolderLayout, snapshot: FreezeSnapshot,
             if failed_paths:
                 return FreezeClearResult(FreezeClearResult.FAILED, failed_paths)
 
-            final = freeze_state(layout)
-            if final != "clear":
-                return FreezeClearResult(FreezeClearResult.NEW_FREEZE)
+            remaining = [str(m.root) for m in members if freeze_state(m) != "clear"]
+            if remaining:
+                return FreezeClearResult(FreezeClearResult.NEW_FREEZE, remaining)
 
+            with exclusive(layout.state_dir / "taint.lock"):
+                if _taint(layout) != snapshot.taint:
+                    return FreezeClearResult(FreezeClearResult.TAINT_CHANGED)
+                if snapshot.taint is not None:
+                    path = layout.state_dir / "canary_taint.json"
+                    path.unlink()
+                    if taint_audit:
+                        try:
+                            taint_audit()
+                        except Exception as exc:
+                            path.write_bytes(snapshot.taint)
+                            return FreezeClearResult(FreezeClearResult.FAILED, [f"audit log: {exc}"])
             return FreezeClearResult(FreezeClearResult.CLEARED)
     except OSError as _ctx_exc:
         if not _lock_entered:
@@ -1232,6 +1320,34 @@ def update_group_main_after_init(root: Path) -> str | None:
     return "group main.json updated"
 
 
+def is_archive(name: str) -> bool:
+    """True for a folder in automatic/ that holds data set aside by worktree_adopt.py."""
+    registry = _registry()
+    path = registry / (name + ".json") if registry else None
+    try:
+        if not path or not _present(path):
+            return False
+        entry = _read_registration(path)
+        # Retired automatic stores still count toward the backup budget.
+        return bool(entry.get("archive") and not entry.get("retired"))
+    except WorkspaceError:
+        return False
+
+
+def _set_aside(entry: dict) -> FolderLayout:
+    """Old data exactly as it was. Good for restore only: nothing in it is a policy in use."""
+    member = FolderLayout(entry["root"], base=entry["base"])
+    _plain(member.base.parent, directory=True)
+    _plain(member.base, directory=True)
+    if _present(member.originals_dir):
+        _plain(member.originals_dir, directory=True)
+    if _read(member.base / "workspace_id") != entry.get("workspace"):
+        raise WorkspaceError("Backup store belongs to a different project.")
+    # Backups without a checkout identity were made by this checkout.
+    member.tree_id = entry["archive"]
+    return member
+
+
 def _archived_store(entry: dict, group: Path) -> FolderLayout:
     """Only the original automatic store survives loss of the verified checkout."""
     root = Path(entry["root"])
@@ -1245,6 +1361,8 @@ def _archived_store(entry: dict, group: Path) -> FolderLayout:
     binding = _read_group_main(group / "main.json")
     if not main or binding != dict(root=str(main.root), id=keyhome.workspace_id(main, create=False)):
         raise WorkspaceError("Main worktree identity changed.")
+    if entry.get("archive"):
+        return _set_aside(entry)
     member = _automatic(root, home, False, tree_id)
     if (not member or not member.external or member.root != root
             or _entry(member) != entry or family(member) != group):

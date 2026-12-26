@@ -1869,8 +1869,8 @@ async def _escalate_shell(
                             "source": "broker_output",
                         }
                         try:
-                            _taint_file = layout.state_dir / "canary_taint.json"
-                            _taint_file.write_text(json.dumps(_taint_data), encoding="utf-8")
+                            from sandbox.connector.worktrees import write_taint
+                            write_taint(layout, _taint_data)
                         except Exception:  # noqa: BLE001
                             pass
                         _audit(layout, session_id, {
@@ -2358,8 +2358,8 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
                             "tool": tool_name,
                         }
                         try:
-                            _taint_file = layout.state_dir / "canary_taint.json"
-                            _taint_file.write_text(json.dumps(_taint_data), encoding="utf-8")
+                            from sandbox.connector.worktrees import write_taint
+                            write_taint(layout, _taint_data)
                         except Exception as _tw_exc:  # noqa: BLE001
                             # Fail-closed: if taint write fails, fall back to quarantine
                             _audit(layout, session_id, {

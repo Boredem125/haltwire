@@ -412,7 +412,10 @@ def report(start: Path, live: bool) -> dict:
                     found = coverage.hook(name, lo.root, full=True, warnings=warnings)
                     if agent == "Claude" and lo.exists() and found["status"] != "covered":
                         warnings.append(found["reason"])
-                    covers[agent] = (coverage.agent(name, lo.root, None), None)
+                    if agent == "Claude" and found["status"] == coverage.COVERED:
+                        found = coverage.agent(name, lo.root, None, full=True)
+                    found["private"]["untried"] = True
+                    covers[agent] = (found, None)
                 rows[agent] = _row("not installed", f"{name} not found on safe PATH",
                                    "If installed, add its directory to PATH.")
             elif agent == "OpenCode":

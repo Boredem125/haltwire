@@ -63,7 +63,7 @@ def storage(root: Path, *, create: bool = False) -> Path:
 
 
 @contextmanager
-def exclusive(path: Path):
+def exclusive(path: Path, *, blocking: bool = True):
     """An OS lock, also released if a writer dies. Never unlink a held lock."""
     if _present(path):
         _plain(path)
@@ -71,11 +71,35 @@ def exclusive(path: Path):
         lock.seek(0)
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
+
+
+def take(source: Path, target: Path, lock: Path) -> bool:
+    """Move a file so that exactly one process gets it. The rename alone does not do that: Windows
+    lets two processes that opened the file before either moved it both succeed."""
+    try:
+        with exclusive(lock):
+            _plain(source)
+            if _present(target):  # POSIX would replace it
+                return False
+            os.rename(source, target)
+    except (OSError, WorkspaceError):
+        return False
+    return True
+
+
+def put_back(target: Path, source: Path) -> None:
+    """Undo :func:`take`. If that stays impossible the file waits, unchanged, where it is."""
+    for _ in range(20):
+        try:
+            os.rename(target, source)
+            return
+        except OSError:  # Windows: somebody is reading it at this moment
+            time.sleep(0.05)
 
 
 def _darwin_local(path: str | Path) -> bool:
@@ -180,6 +204,9 @@ def _roots(start: Path):
                         f"but its Git metadata now points to {tree.main}. "
                         "Run haltwire init in this worktree to review the change."
                     )
+                from sandbox.connector.worktrees import only_waiting
+                if _present(folder / PRESERVING) and only_waiting(folder, reg_data):
+                    return folder, False  # it has adopted the main policy
         if _present(folder / ".sandbox"):
             return folder, True
         if _present(folder / PRESERVING):

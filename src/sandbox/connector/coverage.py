@@ -523,6 +523,8 @@ def _environments(found, run) -> dict:
         entry = _entry(UNKNOWN, "no check has run there", NOT_KNOWN)
         if key == "vendor_cloud":
             entry = _entry(NOT_COVERED, "a hook on this computer can't reach them", OURS)
+        elif key == "terminal" and found["private"].get("untried"):
+            entry = _entry(UNKNOWN, "command absent from PATH, hook not tried", NOT_KNOWN)
         elif everywhere or blocked and key in ("terminal", "unattended"):
             entry = _entry(found["status"], found["reason"], TESTED)
         elif key == "terminal":

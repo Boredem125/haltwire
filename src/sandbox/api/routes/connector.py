@@ -206,6 +206,8 @@ async def connector_approve(
             f"{outcome['oversight']['min_reason_chars']} characters is required."))
     if status == "awaiting_second":
         return {"request_id": request_id, "state": "awaiting_second_approval", "approvals": outcome["approvals"]}
+    if "result" not in outcome:  # frozen, managed, not enrolled, changed: nothing was approved
+        raise HTTPException(status_code=409, detail=f"Not approved: {outcome.get('reason') or status}")
     result = outcome["result"]
     return {
         "request_id": request_id,

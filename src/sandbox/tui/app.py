@@ -80,12 +80,14 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
-    DataTable,
     Footer,
     Input,
     Label,
     Static,
 )
+
+from sandbox.connector import open_questions as oq  # noqa: E402
+from sandbox.tui.answering import LOST, NOTHING, Answering, QuestionTable, when  # noqa: E402
 
 # Also patch the cached constant in case textual was imported before us.
 import textual.constants as _tc  # noqa: E402
@@ -95,13 +97,6 @@ if os.environ.get("TEXTUAL_COLOR_SYSTEM") and _tc.COLOR_SYSTEM != os.environ["TE
 # ---------------------------------------------------------------------------
 # Rich markup helpers (Textual renders Rich markup in Static/Label widgets)
 # ---------------------------------------------------------------------------
-
-
-def _approval_succeeded(outcome: dict[str, Any]) -> bool:
-    status = outcome.get("status")
-    result = outcome.get("result", {})
-    return (status in ("executed", "approved") and isinstance(result, dict)
-            and result.get("state", status) in ("executed", "approved"))
 
 
 def _full_text(value: object, limit: int | None = None, style: str = "") -> Text:
@@ -281,18 +276,9 @@ def _read_explanation(layout: Any, record: dict[str, Any]) -> str | None:
             try:
                 data = json.loads(exp_file.read_text(encoding="utf-8"))
                 return data.get("text") or data.get("explanation") or None
-            except (OSError, ValueError):
+            except (OSError, ValueError, AttributeError):
                 pass
-
-    # Fallback: newest file by mtime
-    try:
-        files = sorted(exp_dir.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
-        if files:
-            data = json.loads(files[0].read_text(encoding="utf-8"))
-            return data.get("text") or data.get("explanation")
-    except (OSError, ValueError):
-        pass
-    return None
+    return None  # never the text of another request: it could make this one look harmless
 
 
 def _format_freeze_time(qdata: dict) -> str:
@@ -641,11 +627,15 @@ class KeyModal(ModalScreen[str | None]):
 class UnfreezeModal(ModalScreen[str | None]):
     """Modal for entering a reviewer id to unfreeze."""
 
+    taint_id = ""
+
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="unfreeze-modal-container"):
             yield Label("Unfreeze Workspace", id="unfreeze-title")
+            if self.taint_id:
+                yield Label(f"Reviewing canary taint {self.taint_id}")
             yield Label("Reviewer id (must have a pinned signing key):")
             yield Input(placeholder="reviewer-id", id="unfreeze-input")
             yield Label("", id="unfreeze-status")
@@ -672,16 +662,16 @@ class UnfreezeModal(ModalScreen[str | None]):
 # Main App
 # ---------------------------------------------------------------------------
 
-class HaltwireApp(App[None]):
+class HaltwireApp(Answering, App[None]):
     """The haltwire watch dashboard."""
 
     CSS_PATH = "styles.tcss"
     TITLE = "haltwire"
 
     BINDINGS = [
-        Binding("a", "approve", "Approve", show=True),
-        Binding("s", "session_approve", "Session", show=True),
-        Binding("d", "deny_selected", "Deny", show=True),
+        Binding("a", "answer('approve')", "Approve", show=True),
+        Binding("s", "answer('session')", "Session", show=True),
+        Binding("d", "answer('deny')", "Deny", show=True),
         Binding("u", "unfreeze", "Unfreeze", show=True),
         Binding("m", "cycle_notify", "Notify", show=True),
         Binding("k", "set_key", "Key", show=True),
@@ -701,8 +691,10 @@ class HaltwireApp(App[None]):
         self._watch_path = watch_path
         self._reviewer = reviewer
         self._layout: Any = None
+        self._project: Any = None
+        self._seen: dict[str, tuple] = {}
         self._pending: list[dict[str, Any]] = []
-        self._selected_rid: str | None = None
+        self._note = NOTHING
         self._event_stats: dict[str, int] = {"allowed": 0, "denied": 0, "ai": 0}
         self._notify_mode: str = "on"  # refreshed each cycle
         self._popups_blocked = False
@@ -720,7 +712,7 @@ class HaltwireApp(App[None]):
         with Horizontal(id="main-area"):
             with Vertical(id="left-column"):
                 with Vertical(id="pending-panel"):
-                    yield DataTable(id="escalation-table")
+                    yield QuestionTable(id="escalation-table", cursor_type="row", show_cursor=False)
                     yield Static("", id="pending-empty", classes="hidden")
                 with Vertical(id="feed-panel"):
                     yield Static("", id="event-feed")
@@ -738,6 +730,7 @@ class HaltwireApp(App[None]):
             self.query_one("#header-status", Static).update(" NO SANDBOX ")
             return
 
+        self._project = oq.one_project(self._layout)
         if self._reviewer is None:
             from sandbox.connector.approval import default_reviewer
             self._reviewer = default_reviewer()
@@ -751,16 +744,15 @@ class HaltwireApp(App[None]):
         self.query_one("#detail-scroll", VerticalScroll).border_title = "Details"
         self.query_one("#feed-panel", Vertical).border_title = "Live activity"
 
-        table = self.query_one("#escalation-table", DataTable)
+        table = self._table
         # Fixed-width columns: ID(9)+Age(5)+Tool(6)+Reason(14)+AI(4) = 38
         # Plus ~6 for cell padding/borders. Command gets the rest.
         table.add_column("ID", width=8)
-        table.add_column("Age", width=4)
+        table.add_column("Age", width=4, key="Age")
         table.add_column("Tool", width=5)
         table.add_column("Command", width=22)
         table.add_column("Reason", width=14)
         table.add_column("AI", width=4)
-        table.cursor_type = "row"
 
         self._do_refresh()
         self.set_interval(1.0, self._do_refresh)
@@ -942,13 +934,11 @@ class HaltwireApp(App[None]):
     def _refresh_pending(self) -> None:
         if self._layout is None:
             return
-        from sandbox.connector.queue import EscalationQueue
-
-        queue = EscalationQueue(self._layout)
-        self._pending = queue.list_pending()
-
-        table = self.query_one("#escalation-table", DataTable)
-        table.clear()
+        table = self._table
+        seen: dict[str, tuple] = {}
+        items = oq.waiting(self._project, self._seen, seen)
+        self._seen = seen
+        self._pending = [item.record for item in items if isinstance(item, oq.Question)]
 
         # Update panel title with count
         try:
@@ -961,7 +951,7 @@ class HaltwireApp(App[None]):
         # Toggle empty-state message
         try:
             empty_w = self.query_one("#pending-empty", Static)
-            if not self._pending:
+            if not items:
                 empty_w.update(
                     "[#636e72]  Nothing waiting -- agent running freely[/]"
                 )
@@ -971,63 +961,51 @@ class HaltwireApp(App[None]):
         except Exception:
             pass
 
-        if not self._pending:
+        was_empty = not self._rows
+        self._fill([self._row(item) for item in items])
+        if not items:
             detail = self.query_one("#detail-pane", Static)
-            detail.update(self._all_clear_text())
-            # Reset detail panel border
-            try:
-                ds = self.query_one("#detail-scroll", VerticalScroll)
-                ds.border_title = "Details"
-                ds.styles.border = ("solid", "#2d3436")
-            except Exception:
-                pass
-            return
+            clear = Text.from_markup(self._all_clear_text())
+            detail.update(clear if self._note == NOTHING else Text(f"{self._note}\n\n").append_text(clear))
+        elif was_empty and len(items) == 1 and self._note != LOST:
+            table.show_cursor = True
+            self.choose(0)
+        elif self._chosen is not None:
+            self._show_detail(self._chosen.record)  # the AI's explanation can arrive later
 
-        for rec in self._pending:
-            rid = rec.get("request_id", "?")
-            ts = rec.get("created_at", 0)
-            tool = rec.get("tool_name", rec.get("kind", ""))[:12]
-            cmd = rec.get("command", rec.get("path", rec.get("url", "")))
-            reason = rec.get("reason_code", "")
-            verdict = rec.get("ai_verdict", {})
-            ai_flag = ""
-            if isinstance(verdict, dict) and verdict.get("flag"):
-                ai_flag = "AI!"
-            elif rec.get("ai_reason"):
-                ai_flag = "AI!"
-
-            table.add_row(
-                _full_text(_short_id(rid)),
-                _age(ts),
-                _full_text(tool),
-                _full_text(cmd[:19] + ("..." if len(cmd) > 19 else "")),
-                _full_text(reason),
-                ai_flag,
-                key=rid,
-            )
-
-        if self._selected_rid:
-            try:
-                idx = next(
-                    i for i, r in enumerate(self._pending)
-                    if r.get("request_id") == self._selected_rid
-                )
-                table.move_cursor(row=idx)
-            except (StopIteration, Exception):
-                pass
+    def _row(self, item: Any) -> tuple[str, Any, list]:
+        """(key, what a person chooses, cells). A text is a request that can't be read."""
+        if isinstance(item, str):
+            return item, item, ["", "", "", _full_text(item, style="yellow"), "", ""]
+        rec = item.record
+        tool = str(rec.get("tool_name", rec.get("kind", "")))[:12]
+        cmd = oq.subject(rec)
+        verdict = rec.get("ai_verdict", {})
+        flagged = isinstance(verdict, dict) and verdict.get("flag") or rec.get("ai_reason")
+        return item.key, item, [
+            _full_text(_short_id(item.request_id)),
+            when(item),
+            _full_text(tool),
+            _full_text(cmd[:19] + ("..." if len(cmd) > 19 else "")),
+            _full_text(rec.get("reason_code", "")),
+            "AI!" if flagged else "",
+        ]
 
     # --- detail pane ---
 
-    @on(DataTable.RowSelected)
-    @on(DataTable.RowHighlighted)
-    def on_row_event(self, event: DataTable.RowHighlighted | DataTable.RowSelected) -> None:
-        if event.row_key is None:
-            return
-        rid = str(event.row_key.value)
-        self._selected_rid = rid
-        rec = next((r for r in self._pending if r.get("request_id") == rid), None)
-        if rec is not None:
-            self._show_detail(rec)
+    def _show_question(self, question: Any) -> None:
+        self._note = NOTHING
+        self._show_detail(question.record)
+
+    def _show_text(self, text: str) -> None:
+        self._note = text
+        self.query_one("#detail-pane", Static).update(_full_text(text))
+        ds = self.query_one("#detail-scroll", VerticalScroll)
+        ds.border_title = "Details"
+        ds.styles.border = ("solid", "#2d3436")
+
+    def _answered(self) -> None:
+        self._do_refresh()
 
     def _show_detail(self, rec: dict[str, Any]) -> None:
         detail = self.query_one("#detail-pane", Static)
@@ -1058,12 +1036,15 @@ class HaltwireApp(App[None]):
         parts.append(Text("Request: ", "bold #0fbcf9").append(_full_text(rid)))
 
         # Command
-        cmd = rec.get("command", rec.get("path", rec.get("url", "")))
         folder = rec.get("exec_cwd") or rec.get("root")
         if folder:
             parts.append(Text("Working folder: ", "bold").append(_full_text(folder)))
-        parts.append(Text("Command:", "bold"))
-        parts.append(_full_text(cmd))
+        command = rec.get("kind", "command") == "command"
+        parts.append(Text("Command:" if command else f"The agent wants to {oq.wants(rec)}:", "bold"))
+        parts.append(_full_text(oq.subject(rec)))
+        if rec.get("mode") == "write":
+            parts.append(Text("With this content:", "bold"))
+            parts.append(_full_text(oq.content(rec)))
         preview = rec.get("script_preview")
         if isinstance(preview, dict):
             parts.append(Text("Script preview:", "bold"))
@@ -1282,142 +1263,6 @@ class HaltwireApp(App[None]):
 
     # --- actions ---
 
-    def action_approve(self) -> None:
-        if not self._selected_rid or not self._layout:
-            self.notify("No escalation selected.", severity="warning")
-            return
-        self._do_approve(self._selected_rid)
-
-    @work(thread=True)
-    def _do_approve(self, rid: str) -> None:
-        import asyncio
-        from sandbox.connector.approval import approve
-
-        try:
-            outcome = asyncio.run(approve(self._layout, rid, self._reviewer))
-        except Exception as exc:
-            self.app.call_from_thread(self.notify, f"Approve failed: {exc}", severity="error")
-            return
-
-        status = outcome.get("status", "")
-        if status == "awaiting_second":
-            self.app.call_from_thread(
-                self.notify, "Approval 1/2 (dual control). Second reviewer needed.",
-                severity="information",
-            )
-        elif status == "same_reviewer":
-            self.app.call_from_thread(
-                self.notify, "Dual control: different reviewer must approve.",
-                severity="warning",
-            )
-        elif status == "not_pending":
-            self.app.call_from_thread(self.notify, "Already taken.", severity="warning")
-        elif status == "key_unavailable":
-            self.app.call_from_thread(
-                self.notify, f"No signing key: {outcome.get('reason', '')}",
-                severity="error",
-            )
-        elif status == "reason_required":
-            self.app.call_from_thread(
-                self.notify, "Oversight requires a reason. Use CLI.",
-                severity="warning",
-            )
-        elif not _approval_succeeded(outcome):
-            result = outcome.get("result") or {}
-            why = outcome.get("reason") or (result.get("reason") or result.get("state")
-                                            if isinstance(result, dict) else None)
-            self.app.call_from_thread(
-                self.notify, f"Not approved: {why or status or 'unknown result'}", severity="error"
-            )
-        else:
-            ec = outcome.get("result", {}).get("exit_code", "?")
-            self.app.call_from_thread(
-                self.notify, f"Approved {_short_id(rid)} (exit {ec})",
-                severity="information",
-            )
-        self.app.call_from_thread(self._do_refresh)
-
-    def action_session_approve(self) -> None:
-        """Approve for session: approve + remember for the agent session."""
-        if not self._selected_rid or not self._layout:
-            self.notify("No escalation selected.", severity="warning")
-            return
-        # Read the record to check eligibility before it leaves pending.
-        from sandbox.connector.queue import EscalationQueue
-        rec = EscalationQueue(self._layout).get(self._selected_rid)
-        if rec is None:
-            self.notify("Request not found.", severity="warning")
-            return
-        from sandbox.connector.memory import session_refusal
-        refusal = session_refusal(rec)
-        if refusal is not None:
-            self.notify(
-                f"Cannot approve for session: {refusal}. Press a to approve once.",
-                severity="warning",
-            )
-            return
-        self._do_session_approve(self._selected_rid, rec)
-
-    @work(thread=True)
-    def _do_session_approve(self, rid: str, rec: dict[str, Any]) -> None:
-        import asyncio
-        from sandbox.connector.approval import approve
-        from sandbox.connector.memory import remember_approved
-
-        try:
-            outcome = asyncio.run(approve(self._layout, rid, self._reviewer))
-        except Exception as exc:
-            self.app.call_from_thread(self.notify, f"Approve failed: {exc}", severity="error")
-            return
-
-        status = outcome.get("status", "")
-        if status == "awaiting_second":
-            self.app.call_from_thread(
-                self.notify, "Approval 1/2 (dual control). Second reviewer needed.",
-                severity="information",
-            )
-        elif status == "same_reviewer":
-            self.app.call_from_thread(
-                self.notify, "Dual control: different reviewer must approve.",
-                severity="warning",
-            )
-        elif status == "not_pending":
-            self.app.call_from_thread(self.notify, "Already taken.", severity="warning")
-        elif status == "key_unavailable":
-            self.app.call_from_thread(
-                self.notify, f"No signing key: {outcome.get('reason', '')}",
-                severity="error",
-            )
-        elif status == "reason_required":
-            self.app.call_from_thread(
-                self.notify, "Oversight requires a reason. Use CLI.",
-                severity="warning",
-            )
-        elif not _approval_succeeded(outcome):
-            # Refused by the broker, by a managed folder or by key enrolment:
-            # nothing ran, so nothing is remembered.
-            result = outcome.get("result") or {}
-            why = outcome.get("reason") or (result.get("reason") or result.get("state")
-                                            if isinstance(result, dict) else None) or status or "unknown result"
-            self.app.call_from_thread(self.notify, f"Not approved: {why}", severity="error")
-        else:
-            # It ran: remember it, unless the reviewer was flagged for fatigue.
-            msg_parts: list[str] = []
-            ec = outcome.get("result", {}).get("exit_code", "?")
-            msg_parts.append(f"Approved {_short_id(rid)} (exit {ec})")
-            oversight = outcome.get("oversight")
-            if not oversight:
-                stored, mem_msg = remember_approved(self._layout, rec, "command")
-                if mem_msg:
-                    msg_parts.append(mem_msg)
-            else:
-                msg_parts.append("not remembered: oversight flagged")
-            self.app.call_from_thread(
-                self.notify, ". ".join(msg_parts),
-                severity="information",
-            )
-        self.app.call_from_thread(self._do_refresh)
-
     def action_cycle_notify(self) -> None:
         """Cycle pop-up mode: on -> silent -> off -> on."""
         env_set = _notify_env()
@@ -1439,26 +1284,6 @@ class HaltwireApp(App[None]):
             self.notify(f"Could not save setting: {exc}", severity="error")
         self._do_refresh()
 
-    def action_deny_selected(self) -> None:
-        if not self._selected_rid or not self._layout:
-            self.notify("No escalation selected.", severity="warning")
-            return
-        self._do_deny(self._selected_rid)
-
-    @work(thread=True)
-    def _do_deny(self, rid: str) -> None:
-        from sandbox.connector.broker import FolderBroker
-        from sandbox.connector.queue import EscalationQueue
-
-        queue = EscalationQueue(self._layout)
-        claimed = queue.claim(rid, self._reviewer)
-        if claimed is None:
-            self.app.call_from_thread(self.notify, "Could not claim.", severity="warning")
-            return
-        queue.finish(rid, FolderBroker.denial(claimed, self._reviewer, "denied via TUI"))
-        self.app.call_from_thread(self.notify, f"Denied {_short_id(rid)}.", severity="information")
-        self.app.call_from_thread(self._do_refresh)
-
     def action_unfreeze(self) -> None:
         if not self._layout:
             self.notify("No sandbox.", severity="warning")
@@ -1476,8 +1301,14 @@ class HaltwireApp(App[None]):
             )
             return
         # Take the snapshot when the dialog opens, before the person types.
-        self._unfreeze_snap = freeze_snapshot(self._layout)
-        self.push_screen(UnfreezeModal(), self._handle_unfreeze)
+        try:
+            self._unfreeze_snap = freeze_snapshot(self._layout)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.notify(f"The freeze state can't be read. Nothing was changed. {exc}", severity="error", markup=False)
+            return
+        modal = UnfreezeModal()
+        modal.taint_id = self._unfreeze_snap.taint_id
+        self.push_screen(modal, self._handle_unfreeze)
 
     def _handle_unfreeze(self, reviewer: str | None) -> None:
         if not reviewer:
@@ -1549,7 +1380,9 @@ class HaltwireApp(App[None]):
             "quarantine_reason": qdata.get("reason", ""),
             "quarantine_trip_kind": qdata.get("trip_kind", ""),
             "was_frozen": bool(snap.flags),
-            "cleared_canary_taint": taint_file.is_file(),
+            "cleared_canary_taint": False,
+            "state": "unfreeze_review",
+            "fingerprint": snap.taint_id,
             "unfrozen_at": time.time(),
         }
         try:
@@ -1576,7 +1409,13 @@ class HaltwireApp(App[None]):
         def _write_audit():
             audit.append(record)
 
-        result = freeze_clear(self._layout, snap, _write_audit)
+        from sandbox.connector.signing import audit_taint_clear
+        result = freeze_clear(self._layout, snap, _write_audit,
+                              lambda: audit_taint_clear(self._layout, reviewer, pinned, record, audit))
+        if result.outcome == FreezeClearResult.TAINT_CHANGED:
+            self.app.call_from_thread(self.notify, "Canary taint changed. It was not cleared. Review again.",
+                                      severity="warning")
+            return
 
         if result.outcome == FreezeClearResult.CLEARED:
             self.app.call_from_thread(

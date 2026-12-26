@@ -306,6 +306,18 @@ function Get-Saved([string]$Runtime) {
     Confirm-Chain $file
     try { $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($file)) } catch { return $null }
     if (-not $text.Trim()) { return $null }
+    $digest = "$here\runtime\$Runtime\launcher.sha256"
+    if ($null -ne (Get-Kind $digest)) {
+        Confirm-Chain $digest
+        $expected = [IO.File]::ReadAllText($digest)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '')
+        } finally { $sha.Dispose() }
+        if ($expected -notmatch '\A[0-9a-f]{64}\z' -or $hash -ne $expected) {
+            Stop-Here "$file does not match $digest. The launcher cannot be restored from this copy."
+        }
+    }
     $text
 }
 
@@ -474,6 +486,31 @@ function Test-HasHandlers($Group) {
     $false
 }
 
+function Test-ClaudeFile {
+    try {
+        $node = Read-Json $claudeFile
+        $entry = $node.items[0].items[0].items[0].items[0].items[0]
+        $program = Get-Text $entry.items[3].raw
+        $launcher = Get-Text $entry.items[4].items[3].raw
+        $folder = [IO.Path]::GetDirectoryName($launcher)
+        $runtime = [IO.Path]::GetFileName($folder)
+        if (-not (Test-Name $runtime) -or $launcher -cne "$here\runtime\$runtime\launcher.py" -or
+            $program -notin @("$folder\python\python.exe", "$folder\python\python3.exe")) { return $false }
+        # Compare every token, including extra keys and handlers.
+        $handler = '{"type":"command","onFailure":"block","timeout":120,"command":' + (Set-Text $program) +
+            ',"args":["-I","-S","-B",' + (Set-Text $launcher) + ',"claude"]}'
+        $events = foreach ($event in 'SessionStart','PreToolUse','UserPromptSubmit','PostToolUse','PostToolUseFailure') {
+            '"' + $event + '":[{"hooks":[' + $handler + ']}]'
+        }
+        $script:jsonAt = 0
+        $actual = [Text.StringBuilder]::new()
+        while ($script:jsonText.Substring($script:jsonAt).Trim()) {
+            [void]$actual.Append((Get-Token))
+        }
+        return $actual.ToString() -ceq ('{"hooks":{' + ($events -join ',') + '}}')
+    } catch { return $false }
+}
+
 function Invoke-Uninstall {
     $installed = $null -ne (Get-Kind $here)
     $tree = $null
@@ -492,6 +529,15 @@ function Invoke-Uninstall {
     if ($claude) {
         Confirm-Chain $claudeFile
         if (-not (Test-File $claudeFile)) { Stop-Here "$claudeFile is a folder. Remove it by hand, then start this again." }
+        if (-not (Test-ClaudeFile)) {
+            Say "$claudeFile has settings haltwire cannot remove safely. Check the following launcher lines:"
+            $line = 0
+            foreach ($value in [IO.File]::ReadLines($claudeFile)) {
+                $line++
+                if ($value.Contains('launcher.py')) { Say "Line $line" }
+            }
+            Stop-Here "Remove only the haltwire handlers that start $here\runtime\ from $claudeFile by hand."
+        }
     }
 
     # Work out the new hooks.json before anything changes.

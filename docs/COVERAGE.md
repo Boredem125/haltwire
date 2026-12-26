@@ -4,6 +4,17 @@ A hook only sees what each vendor sends it. `haltwire doctor` therefore says wha
 covered, what is not, and what nobody has checked. There are three values: `covered`,
 `not covered` and `unknown`. What no check proved is `unknown`.
 
+## Shared machine upgrades
+
+Claude and Codex can share a runtime. With `haltwire init --global --only claude`
+or `--only codex`, only the selected agent's hook file changes. When a release
+updates their shared runtime, both agents use the new release on the next hook
+call. The installer tests both agents before switching. If either test fails,
+the current release stays active.
+
+When an agent command is missing from PATH, doctor can still inspect the hook
+files. It reports any inspection failure and leaves terminal coverage unknown.
+
 ## Exit codes
 
 They follow the agents found on this computer, one status each: 0 when all are covered,

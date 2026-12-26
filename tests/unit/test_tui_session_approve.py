@@ -331,7 +331,7 @@ class TestDetailPaneAgentInfo:
 # ---------------------------------------------------------------------------
 
 def _outcome(status, **extra):
-    async def fake(layout, rid, reviewer, reason=""):
+    async def fake(layout, rid, reviewer, reason="", *, check=None):
         return {"status": status, "result": {"exit_code": 0, "reason": "why"}, **extra}
     return fake
 
@@ -353,7 +353,8 @@ async def _press_s(root, monkeypatch, approve_fn):
     async with app.run_test(size=(140, 45)) as pilot:
         await pilot.pause()
         rec = dict(app._pending[0])
-        app._selected_rid = rec["request_id"]
+        await pilot.press("down")
+        await pilot.pause(0.6)  # a key right after the question appears does not count
         await pilot.press("s")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -374,7 +375,8 @@ async def test_s_approves_and_remembers(sandbox_dir, rememberable_escalation, mo
 ])
 async def test_s_remembers_nothing_unless_it_ran(sandbox_dir, rememberable_escalation, monkeypatch, status):
     calls, entries, _ = await _press_s(sandbox_dir, monkeypatch, _outcome(status))
-    assert len(calls) == 1 and entries == []
+    # Here the request stays free, so "not_pending" means that a claim failed: it is tried again.
+    assert (calls if status == "not_pending" else len(calls) == 1) and entries == []
 
 
 async def test_s_remembers_nothing_for_a_flagged_reviewer(sandbox_dir, rememberable_escalation, monkeypatch):

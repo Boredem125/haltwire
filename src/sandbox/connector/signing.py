@@ -74,6 +74,8 @@ def _tag_bytes(tag: str) -> bytes:
 
 def _canonical(record: dict[str, Any], fields: list[str] | tuple[str, ...] = _SIGNED_FIELDS) -> bytes:
     bundle = {k: record.get(k) for k in fields}
+    if record.get("state") in ("unfreeze_review", "taint_cleared"):
+        bundle["cleared_canary_taint"] = record.get("cleared_canary_taint")
     return json.dumps(bundle, sort_keys=True, separators=(",", ":"), default=str).encode()
 
 
@@ -214,6 +216,15 @@ def sign_record(layout, reviewer_id: str, record: dict[str, Any]) -> dict[str, A
     data = _tag_bytes(tag) + b"\x00" + _canonical(record)
     record["signature"] = sign_message(data, key)
     return record
+
+
+def audit_taint_clear(layout, reviewer, pinned, record, audit):
+    receipt = dict(record, state="taint_cleared", cleared_canary_taint=True)
+    receipt.pop("signature", None)
+    sign_record(layout, reviewer, receipt)
+    if receipt["signer_public_key"] != pinned:
+        raise ValueError("Reviewer key changed during unfreeze.")
+    audit.append(receipt)
 
 
 def verify_record(record: dict[str, Any]) -> bool:

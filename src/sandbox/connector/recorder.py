@@ -80,12 +80,13 @@ def _save_usage(store: Path, projects: _Usage) -> None:
 def _budget(store: Path, originals: Path, size: int) -> tuple[str, _Usage]:
     """Called under backups.lock. Only walk blobs for uncached projects."""
     from sandbox.connector.workspace import WorkspaceError, _plain
+    from sandbox.connector.worktrees import is_archive
 
     cached = _cached_usage(store / _USAGE_FILE)
     projects: _Usage = {}
     for project in store.iterdir():
-        if not _PROJECT_ID.fullmatch(project.name):
-            continue
+        if not _PROJECT_ID.fullmatch(project.name) or is_archive(project.name):
+            continue  # what a person set aside must not use up the space for new backups
         other = project / ".sandbox" / "originals"
         try:
             for folder in (project, other.parent, other):

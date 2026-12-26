@@ -16,6 +16,8 @@ def decide(agent, raw):
     info = dict(hookEventName="PreToolUse")
     if "check" in str(data["tool_input"]):
         info.update(permissionDecision="deny", permissionDecisionReason="decoy")
+    if data.get("tool_use_id") == "grant":
+        info.update(permissionDecision="deny", permissionDecisionReason="retry exactly the same call")
     return dict(hookSpecificOutput=info)
 """
 

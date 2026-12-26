@@ -43,7 +43,9 @@ def _elevated() -> bool:
     return os.geteuid() == 0
 
 
-pytestmark = pytest.mark.skipif(_elevated(), reason="the scripts refuse a test folder for an administrator")
+# Every wait for a process has its own limit. The usual 30 s is too short for many shells on a busy computer.
+pytestmark = [pytest.mark.skipif(_elevated(), reason="the scripts refuse a test folder for an administrator"),
+              pytest.mark.timeout(120)]
 ps_only = pytest.mark.skipif(not WINDOWS, reason="Windows PowerShell 5.1")
 
 KINDS = ["ps1", "sh"] if WINDOWS else ["sh"]
@@ -138,9 +140,8 @@ class Box:
         self.active("py-a", "v0", "")
         self.active("py-b", "v2", "v1")
         self.install()
-        shutil.copy(self.script, self.home / self.script.name)
-        self.claude.write_bytes(dumps({"hooks": {
-            "PreToolUse": [{"matcher": "*", "hooks": [self.entry()]}], "SessionStart": [{"hooks": [self.entry()]}]}}))
+        shutil.copy(self.script, self.home / f"repair.{kind}")
+        self.claude.write_bytes(dumps(self.claude_settings()))
         self.codex.write_bytes(dumps({"hooks": {"PreToolUse": [{"hooks": [self.entry()]}]}}))
 
     def path(self, path) -> str:
@@ -149,6 +150,13 @@ class Box:
 
     def runtime_path(self, runtime: str = "py-b") -> str:
         return self.path(self.home / "runtime" / runtime) + ("\\" if self.kind == "ps1" else "/")
+
+    def claude_settings(self, runtime="py-b"):
+        from sandbox.connector.machine_install import settings
+        base = self.runtime_path(runtime)
+        python = base + (r"python\python.exe" if self.kind == "ps1" else "python/bin/python3")
+        return settings(dict(type="command", onFailure="block", timeout=120, command=python,
+                             args=["-I", "-S", "-B", base + "launcher.py", "claude"]))
 
     def entry(self, runtime: str = "py-b") -> dict:
         base = self.runtime_path(runtime)
@@ -304,9 +312,7 @@ def test_without_a_previous_version_it_switches_the_runtime(box):
     assert (done.returncode, done.stderr) == (0, ""), done.stdout
     assert json.loads(box.codex.read_bytes()) == {
         "hooks": {"PreToolUse": [other, {"hooks": [box.entry("py-a")]}]}, "note": "ours"}
-    assert json.loads(box.claude.read_bytes()) == {"hooks": {
-        "PreToolUse": [{"matcher": "*", "hooks": [box.entry("py-a")]}],
-        "SessionStart": [{"hooks": [box.entry("py-a")]}]}}
+    assert json.loads(box.claude.read_bytes()) == box.claude_settings("py-a")
     assert box.read("install.json") == {
         "format": 1, "runtime": "py-a", "previous_runtime": "", "claude_file": box.path(box.claude),
         "codex_file": box.path(box.codex)}
@@ -471,7 +477,7 @@ def test_a_killed_repair_leaves_working_hooks_and_can_be_repeated(ps):
         run.kill()
         run.wait()
     assert run.returncode == 1  # TerminateProcess
-    assert json.loads(ps.claude.read_bytes())["hooks"]["SessionStart"] == [{"hooks": [ps.entry("py-a")]}]
+    assert json.loads(ps.claude.read_bytes()) == ps.claude_settings("py-a")
     assert json.loads(ps.codex.read_bytes()) == {"hooks": {"PreToolUse": [{"hooks": [ps.entry("py-b")]}]}}
     done = ps.run("repair")
     assert done.returncode == 0, done.stdout
@@ -722,7 +728,7 @@ def test_a_replaced_hook_file_keeps_its_rights(ps):
 
     before = rights()
     assert ps.run("repair").returncode == 0
-    assert ps.entry("py-a")["command"] in json.dumps(json.loads(ps.claude.read_bytes())).replace("\\\\", "\\").replace('\\"', '"')
+    assert ps.claude_settings("py-a")["hooks"]["SessionStart"][0]["hooks"][0]["command"] in json.dumps(json.loads(ps.claude.read_bytes())).replace("\\\\", "\\").replace('\\"', '"')
     assert rights() == before
 
 

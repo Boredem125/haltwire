@@ -187,7 +187,7 @@ def test_source_and_closure():
     assert any("WARNING" in m for m in messages)
     packages = {p.parts[0] for p in files}
     assert {"sandbox", "pydantic_core", "rich", "markdown_it", "mdurl", "typing_inspection"} <= packages
-    assert not packages.intersection({"textual", "uvicorn", "google", "fastapi", "pip"})
+    assert not packages.intersection({"textual", "uvicorn", "fastapi", "pip"})
     assert version
 
 

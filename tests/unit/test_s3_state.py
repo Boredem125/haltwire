@@ -116,7 +116,7 @@ def test_verify_reads_what_the_quick_check_skips(tree, monkeypatch):
     assert state.verify("claude") == [f"ordinary users can change {deep}"]
     monkeypatch.setattr(cm, "_user_can_change", lambda p: False)
     (runtime() / "launcher.saved").write_text("other")
-    assert state.verify("codex") == [f"damaged {runtime() / 'launcher.py'}"]
+    assert state.verify("codex") == [f"damaged {runtime() / 'launcher.saved'}"]
 
 
 def test_release_is_compiled(tree):
