@@ -10,9 +10,9 @@ def keys_group() -> None:
 
 
 def _layout(path: str):
-    from sandbox.connector.layout import FolderLayout
+    from sandbox.cli.connector_cmds import _user_layout
 
-    layout = FolderLayout.discover(path)
+    layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
@@ -94,7 +94,7 @@ def keys_pin(reviewer_id: str, path: str, force: bool) -> None:
         pins = keyhome.read_pins(layout)
         pins[reviewer_id] = {
             "public_key": pub_hex,
-            "workspace_root": str(layout.root),
+            "workspace_root": str(layout.policy_owner.root),
             "pinned_at": time.time(),
             "retired_at": None,
         }

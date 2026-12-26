@@ -63,13 +63,34 @@ def _snapshot_write_targets(
     # Snapshot the file if it exists
     from sandbox.connector.recorder import FolderRecorder
 
+    _snap_root = layout.root
+    if layout.pin:
+        target_path = str(Path(payload["cwd"]) / target_path)
+        # For a file in a verified worktree, use the worktree root as the
+        # recorder jail so the containment check passes, while storing the
+        # backup in the pinned project's originals.
+        if layout.verified_worktrees:
+            from sandbox.connector.sessions import effective_root as _snap_eff
+            _sr = _snap_eff(layout, target_path)
+            if _sr is not None:
+                _snap_root = _sr
     recorder = FolderRecorder(
-        layout.root,
+        _snap_root,
         session_id=payload.get("session_id", ""),
         originals_dir=layout.originals_dir,
     )
     snapshot = recorder.snapshot_file(target_path, reason="pre-edit snapshot")
     if snapshot:
+        # The store belongs to the session. The file may belong to another checkout.
+        if _snap_root == layout.root and layout.tree_id:
+            snapshot["worktree_root"] = str(layout.root)
+            snapshot["worktree_tree"] = layout.tree_id
+        elif _snap_root != layout.root:
+            snapshot["worktree_root"] = str(_snap_root)
+            for _vw in layout.verified_worktrees:
+                if Path(_vw["root"]).resolve() == _snap_root.resolve():
+                    snapshot["worktree_tree"] = _vw.get("tree", "")
+                    break
         snapshots.append(snapshot)
         # Log to timeline
         _log_snapshot(layout, snapshot)
@@ -104,7 +125,11 @@ def _log_snapshot(layout: FolderLayout, snapshot: dict[str, Any]) -> None:
             if reason := snapshot.get("backup_skipped"):
                 import uuid
                 tmp = layout.tmp_dir / (uuid.uuid4().hex + ".tmp")
-                name = Path(snapshot["abs_path"]).relative_to(layout.root).as_posix()
+                _abs = Path(snapshot["abs_path"])
+                root = Path(snapshot.get("worktree_root", layout.root))
+                name = _abs.relative_to(root).as_posix() if _abs.is_relative_to(root) else str(_abs)
+                if root != layout.root or layout.tree_id:
+                    name = f"[worktree {root.name}] {name}"
                 tmp.write_text(f"{snapshot['timestamp']} {json.dumps(name, ensure_ascii=False)} - {reason}",
                                encoding="utf-8")
                 os.replace(tmp, status)
@@ -270,6 +295,12 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     from sandbox.connector.policy_versions import enforced_policy
     from sandbox.connector.risk import assess
 
+    if layout.pin:
+        from sandbox.connector.sessions import validate_pin
+        try:
+            validate_pin(layout, payload)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _pre_output("deny", str(exc))
     if layout.external:
         from sandbox.connector.workspace import validate_external
         try:
@@ -308,6 +339,14 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # The approved policy version (or, if the file drifted, the stricter of the
     # approved and on-disk versions). _audit stamps policy_version on records.
     policy, policy_info = enforced_policy(layout)
+    if layout.pin:
+        from sandbox.connector.sessions import destination_policy
+        try:
+            policy = destination_policy(layout, payload, policy)
+            agent = "claude-code" if layout.pin["agent"] == "claude" else "codex"
+            payload = {**payload, "session_id": layout.consent, "agent": {"kind": agent}}
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _pre_output("deny", str(exc))
 
     # F1 (N5): wire all 5 bundle sections into real decision paths.
     # bundle_enforced is set by enforced_policy when a verified bundle exists.
@@ -421,21 +460,39 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # Quarantine flag: while set, deny everything except Read/Glob/Grep and
     # mcp__sandbox__*, exactly like locked mode.  The flag is written by
     # tripwire.quarantine on a canary hit or exfil detection.
+    # Uses freeze_state so a local-only flag or an unknown state also denies.
     _QUARANTINE_ALLOW = {"Read", "Glob", "Grep"}
-    _quarantine_file = layout.state_dir / "quarantine.json"
-    if _quarantine_file.is_file():
+    from sandbox.connector.worktrees import freeze_state as _freeze_state
+    _fstate = _freeze_state(layout)
+    if _fstate != "clear":
         if not tool_name.startswith("mcp__sandbox__") and tool_name not in _QUARANTINE_ALLOW:
             _qreason = ""
-            try:
-                _qdata = json.loads(_quarantine_file.read_text(encoding="utf-8"))
-                _qreason = _qdata.get("reason", "tripwire")
-            except Exception:  # noqa: BLE001
-                _qreason = "tripwire"
+            if _fstate == "unknown":
+                _qreason = "freeze state unknown"
+            else:
+                try:
+                    _local_qf = layout.state_dir / "quarantine.json"
+                    _local_qf.lstat()
+                    _qdata = json.loads(_local_qf.read_text(encoding="utf-8"))
+                    _qreason = _qdata.get("reason", "tripwire")
+                except Exception:  # noqa: BLE001
+                    try:
+                        _qdata = json.loads(layout.quarantine_flag.read_text(encoding="utf-8"))
+                        _qreason = _qdata.get("reason", "tripwire")
+                    except Exception:  # noqa: BLE001
+                        _qreason = "tripwire"
+            _reason_code = "QUARANTINE" if _fstate == "frozen" else "FREEZE_UNKNOWN"
             _audit(layout, session_id, {
                 "event": "denied", "tool": tool_name,
-                "reason_code": "QUARANTINE",
+                "reason_code": _reason_code,
                 "reason": f"workspace is quarantined ({_qreason}); run `sandbox unfreeze`",
             })
+            if _fstate == "unknown":
+                return _pre_output("deny", (
+                    "SANDBOX DENIED [FREEZE_UNKNOWN]: the freeze state of this workspace "
+                    "cannot be determined. Only reads are allowed. Check storage and "
+                    "run `sandbox status` to see what is wrong."
+                ))
             return _pre_output("deny", (
                 "SANDBOX DENIED [QUARANTINE]: this workspace is quarantined after a "
                 "tripwire violation. Only reads are allowed. Run `sandbox unfreeze` "
@@ -479,17 +536,22 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
                                        layout=layout, mode="hook")
             if _tw_trip is not None and _tw_trip.get("kind") != "quarantined":
                 # Quarantine: write the flag and deny.  ALWAYS deny even if
-                # quarantine/sign/audit raise (finding 4).
+                # quarantine/sign/audit raise.
+                # Generate explanation_id BEFORE freeze so it is
+                # written as part of the incident.  No code may rewrite
+                # a flag after freeze().
+                import secrets as _se
+                _tw_exp_id = f"tw-{_se.token_hex(4)}"
                 try:
-                    _tripwire.quarantine(layout, session_id, _tw_trip)
+                    _tripwire.quarantine(layout, session_id, _tw_trip,
+                                         explanation_id=_tw_exp_id)
                 except Exception:  # noqa: BLE001
                     # Write a minimal quarantine flag if signing failed
                     try:
-                        _qf = layout.state_dir / "quarantine.json"
-                        _qf.write_text(json.dumps({
-                            "reason": "tripwire_stop",
-                            "trip_kind": _tw_trip.get("kind", ""),
-                        }), encoding="utf-8")
+                        from sandbox.connector.worktrees import freeze
+                        freeze(layout, {"reason": "tripwire_stop",
+                                        "trip_kind": _tw_trip.get("kind", ""),
+                                        "explanation_id": _tw_exp_id})
                     except Exception:  # noqa: BLE001
                         pass
                 # Full evidence goes to audit only (never to the agent)
@@ -500,18 +562,6 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
                     "trip_kind": _tw_trip.get("kind"),
                     "canary_name": _tw_trip.get("canary_name"),
                 })
-                # F7: generic deny reason -- no canary name, encoding, or value
-                # Generate explanation_id and write it to quarantine.json
-                import secrets as _se
-                _tw_exp_id = f"tw-{_se.token_hex(4)}"
-                try:
-                    _qf_tw = layout.state_dir / "quarantine.json"
-                    if _qf_tw.is_file():
-                        _qd = json.loads(_qf_tw.read_text(encoding="utf-8"))
-                        _qd["explanation_id"] = _tw_exp_id
-                        _qf_tw.write_text(json.dumps(_qd), encoding="utf-8")
-                except Exception:  # noqa: BLE001
-                    pass
                 # Spawn Gemini explanation in the background
                 try:
                     from sandbox.connector.explain import spawn_explanation as _spawn_exp
@@ -538,8 +588,8 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
                 "error": str(_tw_exc)[:200],
             })
 
-        # Note: the separate exfil_scan on PreToolUse args was removed (finding 7:
-        # double scan).  tripwire.check already runs _check_canary_exfil on the
+        # Note: the separate exfil_scan on PreToolUse args was removed because
+        # it duplicated the scan.  tripwire.check already runs _check_canary_exfil on the
         # full args text, covering canary exfil detection without a second pass.
 
     # Resolve WHO is acting — authority is granted to an identity, not a command.
@@ -552,9 +602,35 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         except OSError:
             return _pre_output("deny", "AUDIT_UNAVAILABLE: cannot record backup status")
 
+    # For calls in a same-group worktree, classify against the worktree root
+    # so files inside it are "inside the project".  Queue, audit and state
+    # stay on the pinned project.
+    # For file tools the target's own root decides; for shell the cwd decides.
+    _classify_layout = layout
+    if layout.verified_worktrees:
+        from sandbox.connector.sessions import effective_root
+        if tool_name in _SHELL_TOOLS:
+            _eff = effective_root(layout, cwd)
+        else:
+            _target = ""
+            for _tk in ("file_path", "notebook_path", "path"):
+                _tv = tool_input.get(_tk)
+                if isinstance(_tv, str) and _tv:
+                    _target = str((Path(cwd) / _tv).resolve())
+                    break
+            _eff = effective_root(layout, _target) if _target else effective_root(layout, cwd)
+        if _eff is not None and _eff != layout.root:
+            _classify_layout = FolderLayout(_eff, base=layout.base)
+            _classify_layout.policy_owner = layout.policy_owner
     result = classify(
-        tool_name, tool_input, policy, layout, cwd=cwd, blocklist=_blocklist(),
+        tool_name, tool_input, policy, _classify_layout, cwd=cwd, blocklist=_blocklist(),
     )
+    # A nested checkout must also respect the enclosing project's protected paths.
+    if (tool_name in _WRITE_TOOLS and _classify_layout.root != layout.policy_owner.root
+            and _classify_layout.root.is_relative_to(layout.policy_owner.root)):
+        outer = classify(tool_name, tool_input, policy, layout.policy_owner, cwd=cwd)
+        if outer.reason_code == "WRITE_PROTECTED":
+            result = outer
 
     if result.reason_code == "WORKSPACE_RUNNER":
         files = _written_this_session(layout, session_id)
@@ -705,7 +781,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
 
                     # Get the task from the last user message
                     _task_text = ""
-                    _task_file = layout.state_dir / "task.txt"
+                    _task_file = layout.task_file
                     if _task_file.is_file():
                         try:
                             _task_text = _task_file.read_text(encoding="utf-8")[:500]
@@ -1354,6 +1430,9 @@ def _govern_tool_call(
         ))
 
     fp = tool_grants.fingerprint(tool_name, tool_input)
+    if layout.pin or layout.tree_id:
+        from sandbox.connector.sessions import digest, scope
+        fp = digest([scope(layout), fp])
     grant = tool_grants.find_grant(layout, fp)
     if grant is not None:
         tool_grants.consume(layout, grant["request_id"])
@@ -1568,7 +1647,7 @@ async def _escalate_shell(
     _is_enrolled = False
     try:
         from sandbox.connector.sync.verified_state import load_verified_state as _lvs
-        _vs = _lvs(layout)
+        _vs = _lvs(layout.policy_owner)
         if _vs is not None:
             _hook_bundle_seq = _vs.policy_sequence
     except Exception:  # noqa: BLE001
@@ -1582,8 +1661,15 @@ async def _escalate_shell(
     # T12c: resolve script content binding (ADR 0010 s9)
     from sandbox.connector.script_pin import resolve as _resolve_script
 
+    # Use the worktree root for script resolution when the command runs there.
+    _script_root = str(layout.root)
+    if layout.verified_worktrees:
+        from sandbox.connector.sessions import effective_root as _script_eff
+        _sr = _script_eff(layout, cwd)
+        if _sr is not None:
+            _script_root = str(_sr)
     _script_res = _resolve_script(
-        result.command, tool_name, cwd, str(layout.root),
+        result.command, tool_name, cwd, _script_root,
         key_home=os.environ.get("SANDBOX_KEY_HOME", ""),
     )
 
@@ -1686,9 +1772,11 @@ async def _escalate_shell(
         return native
 
     if not Path(cwd).is_relative_to(layout.root):
-        audit_cwd_refusal(layout, tool_name, result.command, cwd, result.reason_code)
-        return _pre_output("deny", f"{result.reason_code}: approval required. The broker cannot run "
-                           "outside the project (INVALID_CWD). Return to the project and retry.")
+        from sandbox.connector.sessions import effective_root as _eff_root
+        if _eff_root(layout, cwd) is None:
+            audit_cwd_refusal(layout, tool_name, result.command, cwd, result.reason_code)
+            return _pre_output("deny", f"{result.reason_code}: approval required. The broker cannot run "
+                               "outside the project (INVALID_CWD). Return to the project and retry.")
 
     request_id = queue.submit(record)
     # In the chain (and alerted, if critical) as soon as it is raised, not
@@ -1787,7 +1875,7 @@ def _safe_marker_id(tool_use_id: str) -> str | None:
 
 
 def _marker_dir(layout: FolderLayout) -> Path:
-    return layout.state_dir / "native_prompt_markers"
+    return layout.session_dir / "native_prompt_markers"
 
 
 def _write_marker(
@@ -1958,7 +2046,10 @@ def _format_escalate_redirect(result: Any) -> str:
 
 def _read_session(layout: FolderLayout) -> dict[str, Any]:
     try:
-        return json.loads(layout.session_file.read_text(encoding="utf-8"))
+        data = json.loads(layout.session_file.read_text(encoding="utf-8"))
+        if layout.pin:
+            data["session_id"] = layout.pin["generation"]
+        return data
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -2037,6 +2128,10 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
         from sandbox.connector.workspace import validate_external
         validate_external(layout)
     layout.ensure_private_ignores()
+    if layout.pin:
+        from sandbox.connector.sessions import validate_pin
+        validate_pin(layout, payload)
+        payload = {**payload, "session_id": layout.consent}
     # A failed call sends its output as `error`. Give it the shape of a normal
     # response, so the same canary scan and change detection cover it.
     failed = payload.get("hook_event_name") == "PostToolUseFailure"
@@ -2111,9 +2206,8 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
                             _tw_post.quarantine(layout, session_id, _trip_post)
                         except Exception:  # noqa: BLE001
                             try:
-                                layout.quarantine_flag.write_text(json.dumps({
-                                    "reason": "tripwire_stop", "trip_kind": "canary_exfil_output",
-                                }), encoding="utf-8")
+                                from sandbox.connector.worktrees import freeze
+                                freeze(layout, {"reason": "tripwire_stop", "trip_kind": "canary_exfil_output"})
                             except Exception:  # noqa: BLE001
                                 pass
                         _audit(layout, session_id, {
@@ -2141,10 +2235,8 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
                                 "error": str(_tw_exc)[:200],
                             })
                             try:
-                                layout.quarantine_flag.write_text(json.dumps({
-                                    "reason": "taint_write_failed",
-                                    "trip_kind": "canary_exfil_output",
-                                }), encoding="utf-8")
+                                from sandbox.connector.worktrees import freeze
+                                freeze(layout, {"reason": "taint_write_failed", "trip_kind": "canary_exfil_output"})
                             except Exception:  # noqa: BLE001
                                 pass
                         _audit(layout, session_id, {
@@ -2173,6 +2265,8 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
         session_id=payload.get("session_id", ""),
         originals_dir=layout.originals_dir,
     )
+    if layout.pin:
+        target_path = str(Path(payload["cwd"]) / target_path)
     final = recorder.finalize_file(target_path, reason="post-tool finalize")
     _log_snapshot(layout, final)
     _write_change_entry(layout, payload, final)

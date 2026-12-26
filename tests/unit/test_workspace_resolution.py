@@ -73,7 +73,9 @@ def test_worktree_gitfile_not_followed(tmp_path):
     (tmp_path / ".git").write_text("gitdir: //remote/untrusted")
     sub = tmp_path / "src"
     sub.mkdir()
-    assert resolve(sub).root == tmp_path
+    # A network gitdir is contradictory metadata. Never follow or adopt it.
+    with pytest.raises(RuntimeError, match="(?i)git|network"):
+        resolve(sub)
 
 
 def test_private_data_and_trust_are_protected(tmp_path):

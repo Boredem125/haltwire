@@ -409,16 +409,19 @@ def _quarantine_flag_path(layout) -> Path:
     For the hook (layout.state_dir based): .sandbox/state/quarantine.json.
     For arena (layout.base based): .sandbox/tripwire_stop (legacy).
     """
-    state_flag = layout.state_dir / "quarantine.json" if hasattr(layout, "state_dir") else None
+    state_flag = getattr(layout, "quarantine_flag", None)
     if state_flag is not None:
         return state_flag
     return layout.base / _STOP_FLAG
 
 
-def quarantine(layout, session_id: str, trip: dict[str, Any]) -> dict[str, Any]:
+def quarantine(layout, session_id: str, trip: dict[str, Any],
+               *, explanation_id: str = "") -> dict[str, Any]:
     """Sign a stop record, append to audit chain, write stop flag.
 
     Returns the signed record with signature_short and chain_head_short.
+    *explanation_id* is written into the freeze flag so no code
+    needs to rewrite the flag after freeze().
     """
     record = {
         "kind": "tripwire_stop",
@@ -434,28 +437,20 @@ def quarantine(layout, session_id: str, trip: dict[str, Any]) -> dict[str, Any]:
         "stopped_at": round(time.time(), 3),
     }
 
-    # H6: write stop flag BEFORE signing so quarantine never fails open
-    # Write both the legacy flag (for arena) and the new flag (for hook)
-    stop_file = layout.base / _STOP_FLAG
-    stop_file.write_text(json.dumps({
-        "session_id": session_id,
-        "stopped_at": record["stopped_at"],
-        "trip_kind": record["trip_kind"],
-    }), encoding="utf-8")
-
-    # Also write the state_dir flag for the hook
-    if hasattr(layout, "state_dir"):
-        qf = layout.state_dir / "quarantine.json"
-        qf.parent.mkdir(parents=True, exist_ok=True)
-        _trigger_path = trip.get("path", "") or trip.get("canary_name", "")
-        qf.write_text(json.dumps({
-            "reason": "tripwire_stop",
-            "session_id": session_id,
-            "stopped_at": record["stopped_at"],
-            "trip_kind": record["trip_kind"],
+    # Publish the stop before signing. A signing error must never reopen the group.
+    if hasattr(layout, "quarantine_flag"):
+        from sandbox.connector.worktrees import freeze
+        incident = {
+            "reason": "tripwire_stop", "session_id": session_id,
+            "stopped_at": record["stopped_at"], "trip_kind": record["trip_kind"],
             "since": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "trigger": _trigger_path,
-        }), encoding="utf-8")
+            "trigger": trip.get("path", "") or trip.get("canary_name", ""),
+        }
+        if explanation_id:
+            incident["explanation_id"] = explanation_id
+        freeze(layout, incident)
+    else:
+        (layout.base / _STOP_FLAG).write_text(json.dumps(record), encoding="utf-8")
 
     # Sign via sign_record (reuse connector signing)
     sign_record(layout, "tripwire", record)
@@ -482,7 +477,14 @@ def quarantine(layout, session_id: str, trip: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_quarantined(layout) -> bool:
-    """Check if the workspace is quarantined (stop flag or quarantine.json exists)."""
-    if hasattr(layout, "state_dir") and (layout.state_dir / "quarantine.json").is_file():
+    """True when the workspace is frozen or its state cannot be determined.
+
+    Uses ``worktrees.freeze_state`` so every reader agrees.  Arena layouts
+    without ``state_dir`` fall back to the legacy base/tripwire_stop check.
+    """
+    try:
+        from sandbox.connector.worktrees import freeze_state
+        return freeze_state(layout) != "clear"
+    except Exception:  # noqa: BLE001
+        # If freeze_state itself fails, fail closed.
         return True
-    return (layout.base / _STOP_FLAG).is_file()

@@ -356,6 +356,21 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             "this folder already has a policy, and init never changes one. To switch it to the "
             f"{preset} template, add --replace-policy. Your audit log is kept; rules you added are not.")
     chosen = preset or presets.DEFAULT
+
+    # Check re-pointed worktrees BEFORE trust.prepare, which can move files.
+    from sandbox.connector.workspace import WorkspaceError as _WsErr
+    try:
+        from sandbox.connector.worktrees import check_repoint_before_init
+        check_repoint_before_init(_Path(path).resolve())
+    except _WsErr as exc:
+        raise click.ClickException(str(exc)) from exc
+    except OSError as exc:
+        raise click.ClickException(
+            f"Cannot verify old worktree group: {exc}"
+        ) from exc
+    except Exception:  # noqa: BLE001 - not a worktree or no registration
+        pass
+
     from sandbox.connector import trust
 
     try:
@@ -431,10 +446,105 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             click.echo(f"  reviewer: {_who} (pinned: in watch, press u and type {_who} to unfreeze)")
     except Exception as exc:  # noqa: BLE001 - init must still succeed
         click.echo(f"  reviewer: not pinned ({exc}); run `keys pin <your-name>`", err=True)
+    # Before trust.record: carry every freeze flag from earlier storage
+    # (the automatic base and the base in the old registration) into the
+    # new .sandbox state.  Until trust.record an existing .sandbox is
+    # refused as unreviewed, so there is no gap.  A carry failure stops
+    # init so a frozen project is never unlocked by accident.
+    _init_root = _Path(result["root"]).resolve()
+    from sandbox.connector.worktrees import (
+        _registry, carry_freeze, register_after_review,
+    )
+    from sandbox.connector.workspace import WorkspaceError, _identity, _present
+
+    _earlier: list[_Path] = []
+    try:
+        from sandbox.connector.workspace import storage as _storage
+        _home = _storage(_init_root, create=False)
+        if _present(_home):
+            _auto_dir = _home / "automatic" / _identity(_init_root)
+            if _present(_auto_dir):
+                _earlier.append(_auto_dir / ".sandbox")
+            from sandbox.connector.worktrees import inspect as _wt_inspect
+            _tree_info = _wt_inspect(_init_root)
+            if _tree_info:
+                _auto_tree = _home / "automatic" / _tree_info.identity
+                if _present(_auto_tree) and _auto_tree != _auto_dir:
+                    _earlier.append(_auto_tree / ".sandbox")
+    except (WorkspaceError, KeyError, TypeError):
+        pass  # key home not set up yet; nothing to carry
+    _reg_dir = _registry()
+    if _reg_dir and _present(_reg_dir):
+        _reg_file = _reg_dir / (_identity(_init_root) + ".json")
+        if _present(_reg_file):
+            try:
+                from sandbox.connector.worktrees import _read_registration
+                _old_reg = _read_registration(_reg_file)
+                _old_base = _Path(_old_reg["base"])
+                if _old_base != _init_root / ".sandbox":
+                    _earlier.append(_old_base)
+            except (WorkspaceError, KeyError, TypeError):
+                pass  # damaged registration; carry_freeze will handle the flags
+    _carried_flags: list = []
+    if _earlier:
+        from sandbox.connector.worktrees import remove_carried_flags
+        try:
+            _carried_flags = carry_freeze(_Layout(result["root"]).state_dir, _earlier)
+        except OSError as _cf_exc:
+            # Without trust.record the project is refused as unreviewed,
+            # which is the safe result.  Never delete an existing .sandbox:
+            # it can hold months of audit log and policy data.
+            raise click.ClickException(
+                f"Cannot carry freeze into new setup: {_cf_exc}"
+            ) from _cf_exc
+
     try:
         trust.record(_Layout(result["root"]))
     except (RuntimeError, OSError, ValueError) as exc:
         raise click.ClickException(f"Could not record trust in the key home: {exc}") from exc
+    # If this project is the main of an existing group, update main.json
+    # so worktrees don't get locked out by a workspace id mismatch.
+    try:
+        from sandbox.connector.worktrees import update_group_main_after_init
+        _grp_msg = update_group_main_after_init(_init_root)
+        if _grp_msg:
+            click.echo(f"  group: {_grp_msg}")
+    except Exception as _grp_exc:  # noqa: BLE001
+        from sandbox.connector.workspace import WorkspaceError as _WE2
+        if isinstance(_grp_exc, _WE2):
+            click.echo(f"  group: {_grp_exc}", err=True)
+            raise SystemExit(1)
+        click.echo(f"  group: could not update ({_grp_exc})", err=True)
+        raise SystemExit(1)
+    # Repair a damaged or re-pointed worktree registration.
+    # init is the human review step.  A freeze in the group must survive.
+    try:
+        _reg_msg = register_after_review(_init_root)
+        if _reg_msg:
+            click.echo(f"  registration: {_reg_msg}")
+    except SystemExit:
+        raise
+    except Exception as _rep_exc:  # noqa: BLE001
+        from sandbox.connector.workspace import WorkspaceError as _WE
+        if isinstance(_rep_exc, _WE):
+            click.echo(f"  registration: {_rep_exc}", err=True)
+            raise SystemExit(1)
+        click.echo(f"  registration: could not check ({_rep_exc})", err=True)
+        raise SystemExit(1)
+    # Remove carried flags only after registration, and only when
+    # workspace.existing opens the new .sandbox.  A freeze that has
+    # to be cleared once more is acceptable; a freeze that disappears
+    # from status is not.
+    if _carried_flags:
+        try:
+            from sandbox.connector.workspace import existing as _ws_existing
+            _lay_check = _ws_existing(_init_root)
+            _new_base = str(_init_root / ".sandbox")
+            if _lay_check and str(_lay_check.base) == _new_base:
+                for _warn in remove_carried_flags(_carried_flags):
+                    click.echo(f"  note: {_warn}", err=True)
+        except Exception:  # noqa: BLE001
+            pass  # leave old flags; they will be carried again on next init
     click.echo(f"Sandbox connector initialized in {result['root']}")
     click.echo(f"  hook:     {result['stub']}")
     if result["settings"]:
@@ -515,10 +625,12 @@ def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
 
 def _user_layout(path):
     """Open an existing layout only. Machine setup is never run by a CLI reader."""
-    from sandbox.connector.workspace import existing
+    from sandbox.connector.workspace import WorkspaceError, existing
 
     try:
         return existing(path)
+    except WorkspaceError as exc:
+        raise click.ClickException(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise click.ClickException("Cannot read haltwire data. Check storage and permissions.") from exc
 
@@ -538,6 +650,44 @@ def status_cmd(path: str, as_json: bool) -> None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
         raise SystemExit(1)
 
+    git_problem = getattr(layout, "git_problem", "")
+    if git_problem:
+        from sandbox.connector.worktrees import freeze_state as _fstate
+        _fs = _fstate(layout)
+        _frozen = _fs == "frozen"
+        _freeze_unknown = _fs == "unknown"
+        _frozen_kind = ""
+        _frozen_reason = ""
+        if _frozen:
+            try:
+                _qsrc = layout.state_dir / "quarantine.json"
+                _qsrc.lstat()
+                _qdata = _json.loads(_qsrc.read_text(encoding="utf-8"))
+                _frozen_kind = _qdata.get("kind", "tripwire")
+                _frozen_reason = _qdata.get("reason", "")
+            except Exception:  # noqa: BLE001
+                _frozen_kind = "unreadable"
+        if as_json:
+            _json_data = {
+                "root": str(layout.root),
+                "git_problem": git_problem,
+                "frozen": None if _freeze_unknown else _frozen,
+                "frozen_kind": _frozen_kind,
+                "frozen_reason": _frozen_reason,
+                "freeze_unknown": _freeze_unknown,
+            }
+            click.echo(_json.dumps(_json_data, indent=2))
+            return
+        click.echo(f"Root:     {layout.root}")
+        click.echo(f"WARNING: Git worktree problem: {git_problem}")
+        if _frozen:
+            click.echo(f"FROZEN:   yes ({_frozen_kind})")
+        elif _freeze_unknown:
+            click.echo("Freeze state: unknown (Git metadata is broken; "
+                       "the group freeze cannot be verified)")
+        click.echo("Approve is refused until the Git problem is resolved.")
+        return
+
     policy = load_policy(layout.policy_file)
     queue = EscalationQueue(layout)
     pending = queue.list_pending()
@@ -553,17 +703,33 @@ def status_cmd(path: str, as_json: bool) -> None:
     managed = is_managed(layout)
     locked = is_locked(layout)
     # Quarantine (tripwire) state
-    _qf = layout.state_dir / "quarantine.json"
-    quarantined = _qf.is_file()
+    from sandbox.connector.worktrees import freeze_state as _fstate_n, roots
+    damaged_records: list[str] = []
+    try:
+        freeze_roots = roots(layout, report_damaged=damaged_records)
+    except (OSError, RuntimeError, ValueError):
+        freeze_roots = [str(layout.root)]
+    _fs_normal = _fstate_n(layout)
+    quarantined = _fs_normal == "frozen"
+    _freeze_unknown_normal = _fs_normal == "unknown"
     quarantine_reason = ""
     quarantine_kind = "tripwire"  # fallback when 'kind' is missing
     if quarantined:
         try:
-            _qdata = _json.loads(_qf.read_text(encoding="utf-8"))
+            _qsrc = layout.state_dir / "quarantine.json"
+            _qsrc.lstat()
+            _qdata = _json.loads(_qsrc.read_text(encoding="utf-8"))
             quarantine_reason = _qdata.get("reason", "")
             quarantine_kind = _qdata.get("kind", "tripwire")
         except Exception:  # noqa: BLE001
-            quarantine_reason = "unknown"
+            try:
+                _qsrc = layout.quarantine_flag
+                _qsrc.lstat()
+                _qdata = _json.loads(_qsrc.read_text(encoding="utf-8"))
+                quarantine_reason = _qdata.get("reason", "")
+                quarantine_kind = _qdata.get("kind", "tripwire")
+            except Exception:  # noqa: BLE001
+                quarantine_reason = "unknown"
 
     from sandbox.connector.install import runtime_exclude_warnings, tracked_runtime_warnings
 
@@ -610,13 +776,18 @@ def status_cmd(path: str, as_json: bool) -> None:
             "pending": pending,
             "managed": managed,
             "locked": locked,
-            "frozen": quarantined,
+            "freeze_roots": freeze_roots,
+            "policy_shared": layout.policy_owner is not layout,
+            "policy_root": str(layout.policy_owner.root),
+            "frozen": None if _freeze_unknown_normal else quarantined,
             "frozen_reason": quarantine_reason,
             "frozen_kind": quarantine_kind if quarantined else "",
+            "freeze_unknown": _freeze_unknown_normal,
             "audit_error": failure,
             "backup_skipped": skipped,
             "trusted_at": trusted_date,
             "git_warnings": git_warnings,
+            "damaged_records": damaged_records,
             "canaries": {"active": canaries_active, "count": canary_count, "warnings": canary_warnings},
         }
         # T9a: additive top-level keys for managed workspaces
@@ -629,6 +800,15 @@ def status_cmd(path: str, as_json: bool) -> None:
         return
 
     click.echo(f"Root:     {layout.root}")
+    if layout.tree_id:
+        if layout.policy_owner is not layout:
+            click.echo(f"Shared policy and reviewers from {layout.policy_owner.root}")
+        elif not layout.external:
+            click.echo("This worktree uses its own reviewed policy and reviewers.")
+        else:
+            click.echo("This worktree has an isolated policy and reviewers.")
+    if len(freeze_roots) > 1:
+        click.echo("Shared freeze covers " + ", ".join(freeze_roots))
     if trusted_date:
         click.echo(f"Trusted:  {trusted_date}")
     if skipped:
@@ -642,6 +822,8 @@ def status_cmd(path: str, as_json: bool) -> None:
     click.echo(f"Managed:  {'yes' if managed else 'no'}")
     click.echo(f"Locked:   {'yes' if locked else 'no'}")
     click.echo(f"Codex:    {_codex_status(layout)}")
+    if _freeze_unknown_normal:
+        click.echo("Freeze state: unknown (cannot verify group freeze; all tools denied)")
     if quarantined:
         click.echo(f"FROZEN:   yes ({quarantine_kind})")
         # Show AI explanation: prefer explanation_id from quarantine.json,
@@ -651,7 +833,9 @@ def status_cmd(path: str, as_json: bool) -> None:
         if _exp_dir.is_dir():
             _exp_id = ""
             try:
-                _qd = _json.loads(_qf.read_text(encoding="utf-8"))
+                _qsrc_exp = layout.state_dir / "quarantine.json"
+                _qsrc_exp.lstat()
+                _qd = _json.loads(_qsrc_exp.read_text(encoding="utf-8"))
                 _exp_id = _qd.get("explanation_id", "")
             except Exception:  # noqa: BLE001
                 pass
@@ -684,6 +868,10 @@ def status_cmd(path: str, as_json: bool) -> None:
         click.echo("Canaries: disabled")
     for _cw in canary_warnings + git_warnings:
         click.echo(f"  WARNING: {_cw}")
+    if damaged_records:
+        click.echo(f"  WARNING: {len(damaged_records)} damaged worktree registration(s) skipped: "
+                    + ", ".join(damaged_records))
+        click.echo("  The list of affected folders may be incomplete.")
     click.echo(f"Pending:  {len(pending)}")
     # T9a: load decision state for per-request refusals
     ds_entries = {}
@@ -1042,6 +1230,11 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
     if layout is None:
         click.echo("No .sandbox/ found.")
         raise SystemExit(1)
+    if getattr(layout, "git_problem", ""):
+        raise click.ClickException(
+            "Git worktree problem prevents approval. "
+            "Resolve the Git problem before approving."
+        )
 
     from sandbox.connector.queue import valid_request_id
 
@@ -1059,6 +1252,8 @@ def approve_cmd(request_id: str, path: str, reason: str, remember: str, reviewer
 
     outcome = asyncio.run(approve(layout, request_id, reviewer, reason))
     status = outcome["status"]
+    if status == "refused":
+        raise click.ClickException(outcome.get("reason") or outcome.get("result", {}).get("reason", "Refused"))
     if status == "not_pending":
         click.echo(f"Could not claim {request_id} (already taken or not pending).")
         raise SystemExit(1)
@@ -1345,54 +1540,30 @@ def restore_cmd(rel_path: str, path: str, sha: str, dry_run: bool) -> None:
     """Restore a file from the originals store."""
     from pathlib import Path
 
+    from sandbox.connector.recorder import restore_snapshot
+    from sandbox.connector.worktrees import check_restore, restore_target
 
-    layout = _user_layout(path)
-    if layout is None:
-        click.echo("No .sandbox/ found.")
-        raise SystemExit(1)
-
-    # Find the original
-    abs_path = (Path(layout.root) / rel_path).resolve()
-    if not abs_path.is_relative_to(layout.root):
-        click.echo(f"Path {rel_path} is outside the root.")
-        raise SystemExit(1)
-
-    # Search originals index for this file
-    target_sha = sha
-    from sandbox.connector.recorder import last_snapshot
-    import re
-    if not target_sha:
-        try:
-            rec = last_snapshot(layout, rel_path)
-        except (OSError, ValueError) as exc:
-            raise click.ClickException("Cannot read the snapshot index.") from exc
-        if warning := rec.get("index_warning"):
-            click.echo(f"Warning: {warning}", err=True)
-        if rec.get("backup_skipped"):
-            raise click.ClickException(f"Backup skipped: {rec['backup_skipped']}")
-        target_sha = rec.get("sha256") if rec.get("original_hash") else None
-
-    if not target_sha or not re.fullmatch("[0-9a-f]{64}", target_sha):
-        click.echo(f"No snapshot found for {rel_path}")
-        raise SystemExit(1)
-
-    # Locate the original file
-    original_path = layout.originals_dir / target_sha[:2] / target_sha[2:]
-    if not original_path.exists():
-        click.echo(f"Original not found: {original_path}")
-        raise SystemExit(1)
-
-    if dry_run:
-        click.echo(f"Would restore {rel_path} from {target_sha}")
-        return
+    def warn(message):
+        click.echo(f"Warning: {message}", err=True)
 
     try:
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_path.write_bytes(original_path.read_bytes())
-        click.echo(f"Restored {rel_path} from {target_sha}")
-    except OSError as e:
-        click.echo(f"Restore failed: {e}")
-        raise SystemExit(1)
+        layout, root, tree_id, target = restore_target(_user_layout(path), Path(path).resolve(), rel_path)
+        digest, data = restore_snapshot(layout, root, tree_id, target, sha, warn)
+        if data is None:
+            raise click.ClickException(f"No snapshot found for {rel_path}")
+
+        if dry_run:
+            click.echo(f"Would restore {rel_path} from {digest}")
+            return
+
+        if not target.parent.is_dir():
+            check_restore(layout, target, root=root, tree_id=tree_id)
+            target.parent.mkdir(parents=True, exist_ok=True)
+        check_restore(layout, target, root=root, tree_id=tree_id)
+        target.write_bytes(data)
+        click.echo(f"Restored {rel_path} from {digest}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(f"Restore failed: {exc}") from exc
 
 
 @click.command("verify")
@@ -1673,19 +1844,45 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
         raise SystemExit(1)
 
-    qf = layout.state_dir / "quarantine.json"
-    taint_file = layout.state_dir / "canary_taint.json"
-    if not qf.is_file() and not taint_file.is_file():
-        click.echo("Workspace is not frozen / not quarantined, and has no canary taint.")
-        return
+    from sandbox.connector.worktrees import (
+        FreezeClearResult, freeze_clear, freeze_snapshot, freeze_state,
+    )
 
-    # Load the quarantine reason
+    _fs = freeze_state(layout)
+    if _fs == "unknown":
+        click.echo("Freeze state is unknown: the group storage cannot be read.\n"
+                    "Check that the key home and families directory are accessible,\n"
+                    "then run unfreeze again.")
+        raise SystemExit(1)
+
+    # Snapshot all flags before the person confirms.
+    snap = freeze_snapshot(layout)
+
+    if not snap.flags:
+        taint_file = layout.state_dir / "canary_taint.json"
+        if not taint_file.is_file():
+            click.echo("Workspace is not frozen / not quarantined, and has no canary taint.")
+            return
+
+    if snap.flags and snap.group:
+        for root in snap.affected:
+            click.echo(f"  {root}")
+        if snap.damaged_records:
+            click.echo(f"  WARNING: {len(snap.damaged_records)} damaged worktree registration(s) skipped: "
+                        + ", ".join(snap.damaged_records))
+            click.echo("  The list of affected folders may be incomplete.")
+        click.confirm("Clear the freeze for this entire group?", default=False, abort=True)
+
+    taint_file = layout.state_dir / "canary_taint.json"
+
+    # Load the quarantine reason from the first snapshot flag.
     qdata: dict = {}
-    if qf.is_file():
+    for _sp, _sb in snap.flags:
         try:
-            qdata = _json.loads(qf.read_text(encoding="utf-8"))
+            qdata = _json.loads(_sb.decode("utf-8"))
+            break
         except Exception:  # noqa: BLE001
-            qdata = {}
+            pass
 
     # Bind to pinned key (same pattern as approval.approve): reject when
     # there is no pinned key or the key doesn't match.  Fail closed.
@@ -1709,10 +1906,11 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
     # Write a signed audit record
     record = {
         "event": "unfreeze",
+        "freeze_roots": snap.affected,
         "reviewer_id": reviewer,
         "quarantine_reason": qdata.get("reason", ""),
         "quarantine_trip_kind": qdata.get("trip_kind", ""),
-        "was_frozen": qf.is_file(),
+        "was_frozen": bool(snap.flags),
         "cleared_canary_taint": taint_file.is_file(),
         "unfrozen_at": __import__("time").time(),
     }
@@ -1739,21 +1937,28 @@ def unfreeze_cmd(path: str | None, opt_path: str, reviewer: str) -> None:
     except Exception:  # noqa: BLE001
         pass
 
-    # Append to audit chain
     audit = FolderAudit(layout.audit_dir, session_id or "unfreeze")
-    audit.append(record)
 
-    # Clear the flag and any canary taint (PostToolUse output hit)
-    if qf.is_file():
-        qf.unlink()
-    if taint_file.is_file():
-        taint_file.unlink()
+    def _write_audit():
+        audit.append(record)
 
-    # Also clear the legacy flag if present
-    legacy = layout.base / "tripwire_stop"
-    if legacy.is_file():
-        legacy.unlink()
+    result = freeze_clear(layout, snap, audit_fn=_write_audit)
 
+    if result.outcome == FreezeClearResult.MEMBERSHIP_CHANGED:
+        raise click.ClickException("Group membership changed during review. Run unfreeze again.")
+    if result.outcome == FreezeClearResult.LOCK_TIMEOUT:
+        raise click.ClickException("Could not acquire the freeze lock. Try again.")
+    if result.outcome == FreezeClearResult.NEW_FREEZE:
+        audit.append({**record, "event": "unfreeze_failed", "outcome": "new_freeze"})
+        raise click.ClickException("A new freeze arrived during the clear. Run unfreeze again.")
+    if result.outcome == FreezeClearResult.FAILED:
+        try:
+            audit.append({**record, "event": "unfreeze_failed", "outcome": "could_not_clear",
+                          "failed_paths": result.failed_paths})
+        except OSError:
+            pass  # the audit failure itself may be what we are reporting
+        click.echo(f"WARNING: could not clear flags at: {', '.join(result.failed_paths)}", err=True)
+        raise SystemExit(1)
     click.echo(f"Unfrozen. Signed by {reviewer}. Audit record written.")
 
 

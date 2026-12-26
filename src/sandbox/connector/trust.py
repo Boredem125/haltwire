@@ -55,8 +55,12 @@ def _check_replacement(layout: FolderLayout) -> str | None:
             pins = json.loads(_read(folder / keyhome.PINS_FILE))
             if not isinstance(pins, dict) or len(pins) > 1 or (pins and default_reviewer() not in pins):
                 raise WorkspaceError("Cannot reset a project with another reviewer.")
-    if _present(layout.quarantine_flag):
+    from sandbox.connector.worktrees import freeze_state as _fstate
+    _fs = _fstate(layout)
+    if _fs == "frozen":
         raise WorkspaceError("Project is frozen. Review it and run haltwire unfreeze first.")
+    if _fs == "unknown":
+        raise WorkspaceError("Freeze state unknown. Check storage and run haltwire status.")
     return legacy_id
 
 

@@ -241,7 +241,7 @@ def workspace_key_dir(layout, *, create: bool = True) -> Path:
         raise KeyHomeError("the key home cannot be resolved (set SANDBOX_KEY_HOME to an absolute path)")
     if _inside(root, layout.root) or _inside(layout.root, root):
         raise KeyHomeError("the key home overlaps the workspace; refusing to keep keys there")
-    wsid = workspace_id(layout, create=create)
+    wsid = workspace_id(getattr(layout, "policy_owner", layout), create=create)
     d = root / wsid
     if create:
         try:
@@ -457,7 +457,7 @@ def write_pin(layout, reviewer_id: str, public_key_hex: str) -> bool:
         return False
     pins[reviewer_id] = {
         "public_key": public_key_hex,
-        "workspace_root": str(layout.root),
+        "workspace_root": str(getattr(layout, "policy_owner", layout).root),
         "pinned_at": time.time(),
         "retired_at": None,
     }

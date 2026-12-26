@@ -325,7 +325,9 @@ def _read_quarantine_explanation(layout: Any) -> str | None:
     if layout is None:
         return None
     qf = layout.state_dir / "quarantine.json"
-    if not qf.is_file():
+    try:
+        qf.lstat()
+    except (OSError, AttributeError):
         return None
     try:
         qdata = json.loads(qf.read_text(encoding="utf-8"))
@@ -789,17 +791,23 @@ class HaltwireApp(App[None]):
         status_w = self.query_one("#header-status", Static)
         ai_w = self.query_one("#header-ai", Static)
 
-        qf = self._layout.state_dir / "quarantine.json"
+        from sandbox.connector.worktrees import freeze_state as _fstate
+        _fs = _fstate(self._layout)
         taint_file = self._layout.state_dir / "canary_taint.json"
 
-        if qf.is_file():
+        if _fs == "frozen":
             try:
+                qf = self._layout.state_dir / "quarantine.json"
+                qf.lstat()
                 qdata = json.loads(qf.read_text(encoding="utf-8"))
                 kind = qdata.get("trip_kind", "")
                 label = f" FROZEN ({kind}) " if kind else " FROZEN "
             except (OSError, ValueError):
                 label = " FROZEN "
             status_w.update(label + ("AUDIT ERROR " if failure else ""))
+            status_w.set_classes("badge-frozen")
+        elif _fs == "unknown":
+            status_w.update(" FREEZE UNKNOWN ")
             status_w.set_classes("badge-frozen")
         elif taint_file.is_file():
             status_w.update(" TAINTED AUDIT ERROR " if failure else " TAINTED ")
@@ -849,26 +857,35 @@ class HaltwireApp(App[None]):
         frozen_b = self.query_one("#frozen-banner", Static)
         tainted_b = self.query_one("#tainted-banner", Static)
 
-        qf = self._layout.state_dir / "quarantine.json"
+        from sandbox.connector.worktrees import freeze_state as _fstate2
+        _fs2 = _fstate2(self._layout)
         taint_file = self._layout.state_dir / "canary_taint.json"
 
-        if qf.is_file():
-            try:
-                qdata = json.loads(qf.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                qdata = {}
+        if _fs2 in ("frozen", "unknown"):
+            qdata = {}
+            if _fs2 == "frozen":
+                try:
+                    _qsrc = self._layout.state_dir / "quarantine.json"
+                    _qsrc.lstat()
+                    qdata = json.loads(_qsrc.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
             # Line 1: action hint (always visible, never truncated)
-            line1 = "WORKSPACE FROZEN -- press u to unfreeze"
-            # Line 2: what tripped + optional AI summary
-            trigger = qdata.get("trigger", "")
-            ts_str = _format_freeze_time(qdata)
-            what = trigger or qdata.get("reason", qdata.get("trip_kind", "tripwire"))
-            line2 = f"{what} at {ts_str}"
-            ai_text = _read_quarantine_explanation(self._layout)
-            if ai_text and qdata.get("explanation_id"):
-                first_sentence = ai_text.split(".")[0].strip()
-                if first_sentence:
-                    line2 += f"  |  AI: {first_sentence}"
+            if _fs2 == "unknown":
+                line1 = "FREEZE STATE UNKNOWN -- check storage and run haltwire status"
+                line2 = "Cannot verify group freeze; all tools denied"
+            else:
+                line1 = "WORKSPACE FROZEN -- press u to unfreeze"
+                # Line 2: what tripped + optional AI summary
+                trigger = qdata.get("trigger", "")
+                ts_str = _format_freeze_time(qdata)
+                what = trigger or qdata.get("reason", qdata.get("trip_kind", "tripwire"))
+                line2 = f"{what} at {ts_str}"
+                ai_text = _read_quarantine_explanation(self._layout)
+                if ai_text and qdata.get("explanation_id"):
+                    first_sentence = ai_text.split(".")[0].strip()
+                    if first_sentence:
+                        line2 += f"  |  AI: {first_sentence}"
             frozen_b.update(f" {line1}\n {line2}")
             frozen_b.remove_class("banner-hidden")
             tainted_b.add_class("banner-hidden")
@@ -1446,15 +1463,29 @@ class HaltwireApp(App[None]):
         if not self._layout:
             self.notify("No sandbox.", severity="warning")
             return
+        # Check freeze state first; an unknown state cannot be unfrozen
+        # and freeze_snapshot would raise on a missing group.
+        from sandbox.connector.worktrees import freeze_snapshot, freeze_state
+        _fs = freeze_state(self._layout)
+        if _fs == "unknown":
+            self.notify(
+                "Freeze state is unknown: the group storage cannot be read. "
+                "Check that the key home and families directory are accessible, "
+                "then run haltwire unfreeze in a terminal.",
+                severity="error",
+            )
+            return
+        # Take the snapshot when the dialog opens, before the person types.
+        self._unfreeze_snap = freeze_snapshot(self._layout)
         self.push_screen(UnfreezeModal(), self._handle_unfreeze)
 
     def _handle_unfreeze(self, reviewer: str | None) -> None:
         if not reviewer:
             return
-        self._do_unfreeze(reviewer)
+        self._do_unfreeze(reviewer, self._unfreeze_snap)
 
     @work(thread=True)
-    def _do_unfreeze(self, reviewer: str) -> None:
+    def _do_unfreeze(self, reviewer: str, snap=None) -> None:
         if not self._layout:
             return
         import json as _json
@@ -1462,19 +1493,36 @@ class HaltwireApp(App[None]):
         from sandbox.connector.audit import FolderAudit
         from sandbox.connector.signing import sign_record
 
-        qf = self._layout.state_dir / "quarantine.json"
+        from sandbox.connector.worktrees import (
+            FreezeClearResult, family, freeze_clear, freeze_snapshot,
+            freeze_state as _fstate,
+        )
+        _fs = _fstate(self._layout)
+        if _fs == "unknown":
+            self.app.call_from_thread(self.notify,
+                                      "Freeze state unknown. Check storage and run haltwire status.",
+                                      severity="error")
+            return
+        if family(self._layout):
+            self.app.call_from_thread(self.notify, "Run haltwire unfreeze in the terminal to confirm the whole group.",
+                                      severity="warning")
+            return
         taint_file = self._layout.state_dir / "canary_taint.json"
 
-        if not qf.is_file() and not taint_file.is_file():
+        if _fs == "clear" and not taint_file.is_file():
             self.app.call_from_thread(self.notify, "Not frozen.", severity="warning")
             return
 
+        if snap is None:
+            snap = freeze_snapshot(self._layout)
+
         qdata: dict = {}
-        if qf.is_file():
+        for _sp, _sb in snap.flags:
             try:
-                qdata = _json.loads(qf.read_text(encoding="utf-8"))
+                qdata = _json.loads(_sb.decode("utf-8"))
+                break
             except Exception:
-                qdata = {}
+                pass
 
         from sandbox.connector import keyhome
         try:
@@ -1500,7 +1548,7 @@ class HaltwireApp(App[None]):
             "reviewer_id": reviewer,
             "quarantine_reason": qdata.get("reason", ""),
             "quarantine_trip_kind": qdata.get("trip_kind", ""),
-            "was_frozen": qf.is_file(),
+            "was_frozen": bool(snap.flags),
             "cleared_canary_taint": taint_file.is_file(),
             "unfrozen_at": time.time(),
         }
@@ -1524,19 +1572,48 @@ class HaltwireApp(App[None]):
             pass
 
         audit = FolderAudit(self._layout.audit_dir, session_id or "unfreeze")
-        audit.append(record)
 
-        if qf.is_file():
-            qf.unlink()
-        if taint_file.is_file():
-            taint_file.unlink()
-        legacy = self._layout.base / "tripwire_stop"
-        if legacy.is_file():
-            legacy.unlink()
+        def _write_audit():
+            audit.append(record)
 
-        self.app.call_from_thread(
-            self.notify, f"Unfrozen by {reviewer}.", severity="information"
-        )
+        result = freeze_clear(self._layout, snap, _write_audit)
+
+        if result.outcome == FreezeClearResult.CLEARED:
+            self.app.call_from_thread(
+                self.notify, f"Unfrozen by {reviewer}.", severity="information"
+            )
+        elif result.outcome == FreezeClearResult.LOCK_TIMEOUT:
+            self.app.call_from_thread(
+                self.notify, "Could not acquire the freeze lock. Try again.", severity="error"
+            )
+        elif result.outcome == FreezeClearResult.MEMBERSHIP_CHANGED:
+            self.app.call_from_thread(
+                self.notify, "Group membership changed. Run unfreeze again.", severity="error"
+            )
+        elif result.outcome == FreezeClearResult.FAILED:
+            audit.append({**record, "event": "unfreeze_failed", "outcome": "could_not_clear",
+                          "failed_paths": result.failed_paths})
+            self.app.call_from_thread(
+                self.notify, f"Could not clear: {', '.join(result.failed_paths)}", severity="error"
+            )
+        elif result.outcome == FreezeClearResult.NEW_FREEZE:
+            try:
+                audit.append({**record, "event": "unfreeze_failed", "outcome": "new_freeze"})
+            except OSError:
+                pass
+            self.app.call_from_thread(
+                self.notify,
+                "A new freeze arrived during the clear. Run unfreeze again.",
+                severity="error",
+            )
+        else:
+            try:
+                audit.append({**record, "event": "unfreeze_failed", "outcome": result.outcome})
+            except OSError:
+                pass
+            self.app.call_from_thread(
+                self.notify, f"Unfreeze failed: {result.outcome}.", severity="error"
+            )
         self.app.call_from_thread(self._do_refresh)
 
     def action_set_key(self) -> None:

@@ -141,18 +141,66 @@ def _identity(root: Path) -> str:
 def _roots(start: Path):
     """Walk metadata only. A worktree's gitfile is a boundary, never an instruction."""
     home = Path.home().resolve()
-    git = None
+    kh = keyhome.key_home_root()
+    registered = kh / "worktrees" if kh and _present(kh / "worktrees") else None
+    first_git = None
     for folder in (start, *start.parents):
         if folder != start and (folder == home or folder.parent == folder):
             break
+        if registered and _present(registered / (_identity(folder) + ".json")):
+            marker = folder / ".git"
+            if not _present(marker) or not stat.S_ISREG(marker.lstat().st_mode):
+                raise WorkspaceError(f"Registered worktree has lost its Git metadata at {folder}.")
+            # A joined worktree whose .git file no longer resolves to the
+            # registered tree must never fall back to a solo automatic session.
+            from sandbox.connector.worktrees import _read_registration
+            reg_data = _read_registration(registered / (_identity(folder) + ".json"))
+            if reg_data.get("joined"):
+                from sandbox.connector.worktrees import inspect
+                try:
+                    tree = inspect(folder)
+                except WorkspaceError:
+                    tree = None
+                # A joined worktree whose .git is retargeted to a non-standard
+                # layout (inspect returns None) must never fall back to solo.
+                if tree is None:
+                    raise WorkspaceError(
+                        "Git worktree moved, removed or replaced. "
+                        "The registration no longer matches the checkout."
+                    )
+                # A joined worktree must not silently change its main project.
+                # Compare only the main project path, not the slot or identity,
+                # so git worktree move and remove+re-add under the same main
+                # behave as before.  A different main requires haltwire init.
+                old_main = str(Path(reg_data["main"]).resolve())
+                new_main = str(tree.main.resolve())
+                if old_main != new_main:
+                    raise WorkspaceError(
+                        f"This worktree was registered under {reg_data['main']} "
+                        f"but its Git metadata now points to {tree.main}. "
+                        "Run haltwire init in this worktree to review the change."
+                    )
         if _present(folder / ".sandbox"):
             return folder, True
         if _present(folder / PRESERVING):
             raise WorkspaceError("Interrupted setup. Run haltwire init to finish review.")
-        if git is None and not home.is_relative_to(folder) and folder.parent != folder:
-            if _present(folder / ".git"):
-                git = folder
-    return git or start, False
+        if first_git is None and not home.is_relative_to(folder) and folder.parent != folder and _present(folder / ".git"):
+            marker = folder / ".git"
+            # A verified linked worktree is a boundary: the worktree mechanism
+            # handles policy sharing.  A nested repo, submodule, bare-layout or
+            # separate-git-dir folder is NOT a boundary: a .sandbox further up
+            # must still cover it.
+            if stat.S_ISREG(marker.lstat().st_mode):
+                from sandbox.connector.worktrees import inspect
+                try:
+                    tree = inspect(folder)
+                except WorkspaceError:
+                    tree = None
+                if tree is not None:
+                    return folder, False
+            # Record but do not return: keep walking up for a .sandbox above.
+            first_git = folder
+    return first_git or start, False
 
 
 def trusted_at(layout: FolderLayout) -> float | None:
@@ -224,7 +272,10 @@ def _validate(layout: FolderLayout) -> FolderLayout:
 def validate_external(layout: FolderLayout) -> None:
     """Recheck a retained layout before allowing access to its mutable state."""
     projects = storage(layout.root) / "automatic"
-    target = projects / _identity(layout.root)
+    if layout.tree_id:
+        from sandbox.connector.worktrees import recheck
+        recheck(layout)
+    target = projects / (layout.tree_id or _identity(layout.root))
     if layout.base != target / ".sandbox":
         raise WorkspaceError("Invalid storage for this project.")
     _plain(projects, directory=True)
@@ -236,13 +287,34 @@ def _publish(stage: Path, destination: Path) -> None:
     os.replace(stage, destination)
 
 
-def _automatic(root: Path, home: Path, create: bool) -> FolderLayout | None:
+def _guard_missing_data(root: Path, home: Path) -> None:
+    """A deleted checkout marker must not unenroll a managed project."""
+    if not _present(home):
+        return
+    for folder in home.iterdir():
+        if not keyhome._ID_RE.fullmatch(folder.name):
+            continue
+        _plain(folder, directory=True)
+        if not _present(folder / "managed"):
+            continue
+        saved = folder / "workspace_root"
+        trust = folder / "trust.json"
+        if ((_present(saved) and Path(_read(saved)) == root)
+                or (_present(trust) and Path(json.loads(_read(trust))["root"]) == root)):
+            raise WorkspaceError("Missing managed project data. Restore the project before continuing.")
+    if _present(home / "families" / _identity(root) / "main.json"):
+        raise WorkspaceError("Missing registered main project data. Refusing solo fallback.")
+
+
+def _automatic(root: Path, home: Path, create: bool, tree_id: str = "") -> FolderLayout | None:
     projects = home / "automatic"
-    target = projects / _identity(root)
+    target = projects / (tree_id or _identity(root))
     layout = FolderLayout(root, base=target / ".sandbox")
+    layout.tree_id = tree_id
     if _present(projects):
         _plain(projects, directory=True)
     if not _present(target):
+        _guard_missing_data(root, home)
         if not create:
             return None
         _directory(projects)
@@ -282,11 +354,13 @@ def resolve_session(start: str | Path) -> FolderLayout:
         if not launch.is_dir():
             raise WorkspaceError("The agent must start in a project folder.")
         root, local = _roots(launch)
+        from sandbox.connector.worktrees import inspect, open_tree
         if local:
-            layout = FolderLayout(root)
-            if not trusted(layout):
+            if not trusted(FolderLayout(root)):
                 raise WorkspaceError("Unrecognised .sandbox. Review the project and run haltwire init.")
-            return _validate(layout)
+            if tree := inspect(root):
+                return open_tree(root, tree, True, True)
+            return _validate(FolderLayout(root))
         if launch == Path.home().resolve() or launch.parent == launch:
             raise WorkspaceError("Start the agent in a project folder, outside home or drive roots.")
         # Compare absolute paths with mount points, retaining a mapped drive
@@ -294,6 +368,8 @@ def resolve_session(start: str | Path) -> FolderLayout:
         original = Path(start).absolute()
         if network_drive(original) or (original != launch and network_drive(launch)):
             raise WorkspaceError("Network or WSL folder. Run haltwire init there before starting.")
+        if tree := inspect(root):
+            return open_tree(root, tree, False, True)
         layout = _automatic(root, storage(root, create=True), True)
         if layout is None:
             raise WorkspaceError("Automatic haltwire data is unavailable.")
@@ -307,7 +383,102 @@ def resolve_session(start: str | Path) -> FolderLayout:
 def existing(start: str | Path) -> FolderLayout | None:
     """User-facing commands may open an existing archive, never create one."""
     launch = Path(start).resolve()
-    root, local = _roots(launch)
+    roots_error: WorkspaceError | None = None
+    try:
+        root, local = _roots(launch)
+    except WorkspaceError as exc:
+        # _roots may raise for a joined worktree whose .git was retargeted
+        # or whose metadata is missing.  CLI readers (status) should still
+        # open and show the problem instead of crashing.
+        roots_error = exc
+        root, local = launch, _present(launch / ".sandbox")
+    from sandbox.connector.worktrees import inspect, open_tree
+    inspect_error: WorkspaceError | None = None
+    try:
+        tree = inspect(root)
+    except WorkspaceError as exc:
+        tree = None
+        inspect_error = exc
+    if tree:
+        # An interrupted setup flagged by _roots must reach the person even
+        # when the worktree .git still links correctly.
+        if roots_error is not None:
+            try:
+                layout = open_tree(root, tree, local, False)
+            except (WorkspaceError, OSError, ValueError, RuntimeError) as exc:
+                layout = None
+                if roots_error is None:
+                    roots_error = WorkspaceError(str(exc))
+            if layout is not None:
+                layout.git_problem = str(roots_error)
+                return layout
+            # open_tree returned None (no storage for the new tree identity).
+            # Fall through to the joined-project search so status can still
+            # show the problem and any freeze.
+        else:
+            try:
+                return open_tree(root, tree, local, False)
+            except (WorkspaceError, OSError, ValueError, RuntimeError) as exc:
+                # open_tree failed (e.g. group dir missing).  Set roots_error
+                # and fall through to the joined-project search so status
+                # can report the problem and show any freeze.
+                roots_error = WorkspaceError(str(exc))
+    # When inspect or _roots failed, check whether this is a joined project.
+    # A joined project with broken Git must still open so that status
+    # can report the problem and show any freeze.  Approve is refused
+    # because git_problem is set.  A project that never joined a group
+    # keeps working despite broken git metadata.
+    git_error = roots_error or inspect_error
+    if git_error is not None:
+        from sandbox.connector.worktrees import _entry
+        joined_layout = None
+        if local:
+            try:
+                layout = FolderLayout(root)
+                entry = _entry(layout)
+                if entry and entry.get("joined"):
+                    joined_layout = layout
+            except (WorkspaceError, OSError, ValueError, KeyError):
+                pass
+        if joined_layout is None:
+            # Walk up from launch to find a registered folder (the user may
+            # be in a subfolder of the worktree whose registration is keyed
+            # by the worktree root, not the subfolder).
+            home = keyhome.key_home_root()
+            registry = home / "worktrees" if home else None
+            if registry and _present(registry):
+                from sandbox.connector.worktrees import _read_registration
+                for candidate in (launch, *launch.parents):
+                    if candidate.parent == candidate:
+                        break
+                    reg_path = registry / (_identity(candidate) + ".json")
+                    if not _present(reg_path):
+                        continue
+                    try:
+                        reg = _read_registration(reg_path)
+                        if reg.get("joined") and reg.get("root") == str(candidate):
+                            layout = FolderLayout(candidate, base=Path(reg["base"]))
+                            joined_layout = layout
+                            root = candidate
+                            break
+                    except (WorkspaceError, OSError, ValueError, KeyError):
+                        pass
+        if joined_layout is not None:
+            joined_layout.git_problem = str(git_error)
+            return joined_layout
+        # Not a joined project.  A local .sandbox still works without Git.
+        if local:
+            return FolderLayout(root)
+        # Check automatic storage before giving up.
+        home = keyhome.key_home_root()
+        if home and _present(home / "automatic"):
+            auto = _automatic(root, storage(root), False)
+            if auto is not None:
+                return auto
+        # Nothing found: re-raise the original error so the user sees
+        # the specific problem ("Interrupted setup", "Invalid Git worktree",
+        # etc.) instead of the generic "No .sandbox/ found".
+        raise git_error
     if local:
         return FolderLayout(root)
     home = keyhome.key_home_root()

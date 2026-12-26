@@ -71,11 +71,28 @@ class FolderLayout:
         self.root = Path(root).resolve()
         self.base = Path(base).absolute() if base is not None else self.root / FOLDER_NAME
         self.external = self.base != self.root / FOLDER_NAME
+        self.policy_owner = self
+        self.tree_id = ""
+        self.pin = None
+        self.consent = ""
+        self.destinations: tuple[str, ...] = ()
+        self.verified_worktrees: list[dict] = []
+        self.git_problem = ""
+
+    @property
+    def session_dir(self) -> Path:
+        if self.pin:
+            return self.state_dir / "sessions" / self.pin["generation"]
+        return self.state_dir
+
+    @property
+    def task_file(self) -> Path:
+        return self.session_dir / "task.txt"
 
     # --- top-level files -------------------------------------------------
     @property
     def policy_file(self) -> Path:
-        return self.base / "policy.json"
+        return self.policy_owner.base / "policy.json"
 
     @property
     def session_file(self) -> Path:
@@ -140,11 +157,13 @@ class FolderLayout:
 
     @property
     def remembered(self) -> Path:
-        return self.state_dir / "remembered.json"
+        return self.session_dir / "remembered.json"
 
     @property
     def quarantine_flag(self) -> Path:
-        return self.state_dir / "quarantine.json"
+        from sandbox.connector.worktrees import family
+
+        return (family(self) or self.state_dir) / "quarantine.json"
 
     # --- helpers ---------------------------------------------------------
     def exists(self) -> bool:

@@ -157,7 +157,7 @@ For a frozen project, review it and run `haltwire unfreeze` first. Managed and m
 
 ### Backup status
 
-`status` and `watch` show the file, UTC time and reason for the last skipped backup. The next successful pre-edit backup in that project clears the warning, including when the file already has a stored copy. The skip remains in the audit log and snapshot index. If an index line is damaged, `restore` warns when a newer record might be missing. A recorded skip still prevents automatic fallback to an older copy.
+`status` and `watch` show the file, UTC time and reason for the last skipped backup. The next successful pre-edit backup in that project clears the warning, including when the file already has a stored copy. The skip remains in the audit log and snapshot index. If an index line is damaged, `restore` warns when a newer record might be missing. A recorded skip prevents automatic fallback to an older copy unless the skip came from a removed worktree. In that case, `restore` warns you and checks the other stores.
 
 Automatic storage counts each stored copy once per project. The limits are 100 MiB per project and 1 GiB overall, with 500 MiB of disk space kept free. A missing originals folder counts as zero. If a project cannot be measured, haltwire reserves its full 100 MiB allowance and retries on the next new backup. Missing or invalid totals trigger a recount under the same lock used to store backups.
 

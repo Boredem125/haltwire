@@ -31,6 +31,7 @@ def is_managed(layout) -> bool:
     Checks both the key-home marker and the sync-dir marker.  If either
     exists the workspace is managed and can never fall back to standalone.
     """
+    layout = getattr(layout, "policy_owner", layout)
     # Check key-home marker
     ws_id = _workspace_id(layout)
     if ws_id:
@@ -60,6 +61,7 @@ def is_locked(layout) -> bool:
     Locked mode denies every call except reads inside the root.  Reads
     still go through non-removable protections and default read denies (N7).
     """
+    layout = getattr(layout, "policy_owner", layout)
     if not is_managed(layout):
         return False
 

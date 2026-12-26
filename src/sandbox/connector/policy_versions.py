@@ -72,7 +72,7 @@ def short(sha: str | None) -> str | None:
 
 
 def history_dir(layout: FolderLayout) -> Path:
-    return layout.base / "policy_history"
+    return layout.policy_owner.base / "policy_history"
 
 
 def _changes_dir(layout: FolderLayout) -> Path:
@@ -156,7 +156,7 @@ def governance_path(layout: FolderLayout, ref: str) -> Path | None:
     p = Path(ref)
     if p.is_absolute():
         return p
-    under_root = layout.root / p
+    under_root = layout.policy_owner.root / p
     return under_root if under_root.exists() else p
 
 
@@ -421,7 +421,7 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
 def version_info(layout: FolderLayout) -> dict[str, Any]:
     """Which policy versions are in force now (no side effects)."""
     try:
-        return _evaluate(layout)[1]
+        return _evaluate(layout.policy_owner)[1]
     except Exception as exc:  # noqa: BLE001 — never break a caller over bookkeeping
         return {"state": "unknown", "error": type(exc).__name__}
 
@@ -570,6 +570,8 @@ def enforced_policy(layout: FolderLayout) -> tuple[FolderPolicy, dict[str, Any]]
     pointer moved to the union of approved and on-disk clauses. The first time
     a given drift is seen it is written to the audit chain.
     """
+    checkout = layout
+    layout = layout.policy_owner
     effective, info, materialize, drifted = _evaluate(layout)
     if drifted:
         store(layout, effective)
@@ -648,8 +650,10 @@ def enforced_policy(layout: FolderLayout) -> tuple[FolderPolicy, dict[str, Any]]
 
     policy = FolderPolicy.model_validate(effective)
     policy._inject_protections()
+    if (checkout is not layout or checkout.pin) and policy.semantic.governance_policy:
+        policy.semantic.governance_policy = str(layout.root / policy.semantic.governance_policy)
     if drifted:
-        _report_drift(layout, info, policy)
+        _report_drift(checkout, info, policy)
     return policy, info
 
 

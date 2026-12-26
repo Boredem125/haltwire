@@ -106,6 +106,36 @@ class FolderBroker:
         through the recorded shell; ``path_access`` performs the file op
         directly; ``fetch`` retrieves a URL.
         """
+        from sandbox.connector.sessions import effective_root, recheck_request
+
+        def invalid_cwd():
+            if self._project_root is not None:
+                from sandbox.connector.hook_eval import audit_cwd_refusal
+                audit_cwd_refusal(self._layout or FolderLayout(self._project_root),
+                                  record.get("tool_name", ""), record.get("command", ""),
+                                  record.get("exec_cwd", ""))
+            return _refusal_record(record, reviewer_id, "INVALID_CWD",
+                                   "Command folder changed or is outside the project")
+
+        # A worktree can supply the command folder, never the request root.
+        if self._project_root is not None and "root" in record:
+            try:
+                if Path(record["root"]) != self._project_root:
+                    return invalid_cwd()
+            except (TypeError, ValueError):
+                return invalid_cwd()
+
+        def check() -> list[dict]:
+            if self._layout is not None:
+                return recheck_request(self._layout, record)
+            if record.get("scope"):
+                raise ValueError("Missing approval workspace")
+            return []
+
+        try:
+            worktrees = check()
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            return _refusal_record(record, reviewer_id, "STALE_APPROVAL", str(exc))
         kind = record.get("kind", "command")
         if kind == "tool_call":
             return self._approve_tool_call(record, reviewer_id, reason)
@@ -131,14 +161,13 @@ class FolderBroker:
         # Recheck after approval. A folder can have become a link while waiting.
         try:
             project = self._project_root or Path(root).resolve(strict=True)
-            if Path(root) != project or Path(command_cwd(project, exec_cwd)) != Path(exec_cwd):
-                raise ValueError("command folder changed")
+            if Path(root) != project:
+                return invalid_cwd()
+            cwd_root = effective_root(self._layout, exec_cwd, worktrees) if self._layout else project
+            if cwd_root is None or Path(command_cwd(cwd_root, exec_cwd)) != Path(exec_cwd):
+                return invalid_cwd()
         except (OSError, ValueError, RuntimeError, TypeError):
-            if self._project_root is not None:
-                from sandbox.connector.hook_eval import audit_cwd_refusal
-                audit_cwd_refusal(self._layout or FolderLayout(self._project_root), tool_name, command, exec_cwd)
-            return _refusal_record(record, reviewer_id, "INVALID_CWD",
-                                   "Command folder changed or is outside the project")
+            return invalid_cwd()
 
         # Read session for shell paths
         session = _read_session(root, self._layout)
@@ -178,7 +207,7 @@ class FolderBroker:
         script_res = None
         if has_fp_v2:
             script_res = _resolve_script(
-                command, tool_name, exec_cwd, root,
+                command, tool_name, exec_cwd, str(cwd_root),
                 key_home=os.environ.get("SANDBOX_KEY_HOME", ""),
             )
 
@@ -215,14 +244,14 @@ class FolderBroker:
             if script_index is not None and script_index < len(argv):
                 script_operand = argv[script_index]
             else:
-                script_operand = Path(root) / rec_script.get("rel", "")
+                script_operand = cwd_root / rec_script.get("rel", "")
 
             script_path = cwd_path / script_operand
 
             try:
                 pin = pin_script(
                     script_path,
-                    Path(root).resolve(),
+                    cwd_root,
                     rec_script.get("sha256", ""),
                     rec_script.get("size", 0),
                 )
@@ -252,23 +281,21 @@ class FolderBroker:
         # Use the clean env from PrivilegeBroker
         clean_env = PrivilegeBroker._clean_env()
 
-        try:
-            proc_result = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: subprocess.run(
-                    argv_exec,
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=self._exec_timeout,
-                    cwd=exec_cwd,
-                    env=clean_env,
-                ),
+        def run_checked():
+            check()
+            return subprocess.run(
+                argv_exec, shell=False, capture_output=True, text=True,
+                timeout=self._exec_timeout, cwd=exec_cwd, env=clean_env,
             )
+
+        try:
+            proc_result = await asyncio.get_event_loop().run_in_executor(None, run_checked)
             exit_code = proc_result.returncode
             stdout = proc_result.stdout
             stderr = proc_result.stderr
             state = "executed"
+        except (ValueError, RuntimeError, KeyError, TypeError) as exc:
+            return _refusal_record(record, reviewer_id, "STALE_APPROVAL", str(exc))
         except subprocess.TimeoutExpired:
             exit_code = -1
             stdout = ""
@@ -288,7 +315,7 @@ class FolderBroker:
                     if script_index is not None and script_index < len(argv):
                         sp = Path(exec_cwd).resolve() / argv[script_index]
                     else:
-                        sp = Path(root) / rec_script.get("rel", "")
+                        sp = cwd_root / rec_script.get("rel", "")
                     post_hash = posix_rehash(sp)
                     if post_hash and post_hash != rec_script.get("sha256", ""):
                         script_changed_during_run = True

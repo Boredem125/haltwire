@@ -267,6 +267,15 @@ def remember_approved(layout: Any, rec: dict[str, Any], scope: str = "command") 
     """
     if scope == "once":
         return False, ""
+    if rec.get("scope", {}).get("pin"):
+        from sandbox.connector.sessions import _open, _load, recheck_request
+        from sandbox.connector.workspace import storage
+        try:
+            recheck_request(layout, rec)
+            key = rec["scope"]["pin"]
+            layout = _open(_load(storage(layout.root) / "sessions" / (key + ".json")))
+        except (OSError, ValueError, RuntimeError, KeyError):
+            return False, "Session or policy changed."
     why = session_refusal(rec)
     if why is not None:
         return False, f"approved once only: {why}"

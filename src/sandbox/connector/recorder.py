@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -121,32 +122,119 @@ def _budget(store: Path, originals: Path, size: int) -> tuple[str, _Usage]:
     return skipped, projects
 
 
-def last_snapshot(layout, name: str) -> dict:
-    """Return the last intact pre-edit record, preserving skips and flagging any damaged tail."""
+def last_snapshot(layout, name: str, *, root: Path | None = None, tree_id: str = "",
+                  sha: str = "") -> dict:
+    """Last indexed pre-edit record for one checkout, including skips and torn tails."""
+    from sandbox.connector.workspace import _plain, _present
+
     path = layout.originals_dir / "index.jsonl"
     match = {}
-    target = layout.root / name
-    if path.is_file():
-        with path.open("rb") as f:
-            for line in f:
-                if not line.strip():
+    target = (root or layout.root) / name
+    if _present(path.parent):
+        _plain(path.parent, directory=True)
+    else:
+        return match
+    has_index = _present(path)
+    if has_index:
+        _plain(path)
+    if not has_index or not path.lstat().st_size:
+        if root is not None and any(re.fullmatch("[0-9a-f]{2}", p.name) for p in path.parent.iterdir()):
+            raise OSError("Snapshot index missing or empty in a nonempty backup store.")
+        return match
+    with path.open("rb") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line.decode("utf-8"))
+                if not isinstance(item, dict) or not isinstance(item.get("rel_path"), str):
+                    raise ValueError("invalid snapshot")
+                if "verdict" in item:
                     continue
-                try:
-                    item = json.loads(line.decode("utf-8"))
-                    if not isinstance(item, dict) or not isinstance(item.get("rel_path"), str):
-                        raise ValueError("invalid snapshot")
-                    if item.get("original_hash") and not item.get("backup_skipped"):
-                        sha = item.get("sha256")
-                        if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
-                            raise ValueError("invalid snapshot digest")
-                except (ValueError, RecursionError):
-                    # A subsequent intact pre-edit record for THIS file supersedes
-                    # the uncertainty. A finalization record never clears it.
-                    match["index_warning"] = "Damaged backup index. A newer snapshot record may be missing."
+                if item.get("original_hash") and not item.get("backup_skipped"):
+                    digest = item.get("sha256")
+                    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                        raise ValueError("invalid snapshot digest")
+                if root is None:
+                    # Change journals look up the path as recorded by the hook.
+                    if layout.root / item["rel_path"] == target:
+                        match = item
                     continue
-                if "verdict" not in item and layout.root / item["rel_path"] == target:
-                    match = item
+                source = Path(item.get("worktree_root", layout.root))
+                if source != root or Path(os.path.abspath(source / item["rel_path"])) != target:
+                    continue
+                if item.get("abs_path") and Path(item["abs_path"]) != target:
+                    continue
+                if (not isinstance(item.get("timestamp"), str)
+                        or not isinstance(item.get("timestamp_ns", 0), int)
+                        or not (item.get("original_hash") or item.get("backup_skipped"))):
+                    raise ValueError("invalid snapshot metadata")
+                if sha and item.get("sha256") != sha:
+                    continue
+                # Legacy originals either lived inside their own checkout or
+                # in its identity-keyed store. Never infer another checkout's ID.
+                implicit = layout.tree_id if source == layout.root else None
+                if item.get("worktree_tree", implicit) != tree_id:
+                    if not match.get("rel_path"):
+                        match["tree_changed"] = True
+                    continue
+            except (ValueError, TypeError, RecursionError):
+                match["index_warning"] = "Damaged backup index. A newer snapshot record may be missing."
+                continue
+            match = item
     return match
+
+
+def _read_original(member, digest: str) -> bytes:
+    from sandbox.connector.workspace import WorkspaceError, _plain
+
+    original = member.originals_dir / digest[:2] / digest[2:]
+    _plain(original.parent, directory=True)
+    _plain(original)
+    data = original.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise WorkspaceError(f"Damaged backup in {member.root}.")
+    return data
+
+
+def restore_snapshot(layout, root: Path, tree_id: str, target: Path, sha: str, warn):
+    """Read the newest matching backup, falling back only for an unusable archive."""
+    from sandbox.connector.workspace import WorkspaceError
+    from sandbox.connector.worktrees import restore_stores
+
+    candidates = []
+    changed = False
+    for member, stale in restore_stores(layout, warn):
+        try:
+            rec = last_snapshot(member, str(target), root=root, tree_id=tree_id, sha=sha)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if stale:
+                warn(f"{member.root}: Cannot read the snapshot index. A newer backup may be missing.")
+                continue
+            raise WorkspaceError(f"Cannot read the snapshot index for {member.root}: {exc}") from exc
+        if warning := rec.get("index_warning"):
+            if stale:
+                warning = "Damaged backup index. A newer backup may be missing."
+            warn(f"{member.root}: {warning}")
+        changed |= bool(rec.get("tree_changed"))
+        if rec.get("rel_path"):
+            # Older indexes have only whole-second UTC timestamps.
+            stamp = (rec["timestamp"], rec.get("timestamp_ns", 0))
+            candidates.append((stamp, member, stale, rec))
+
+    for _, member, stale, rec in sorted(candidates, key=lambda item: item[0], reverse=True):
+        try:
+            if rec.get("backup_skipped"):
+                raise WorkspaceError(f"Backup skipped: {rec['backup_skipped']}")
+            digest = rec["sha256"]
+            return digest, _read_original(member, digest)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not stale:
+                raise
+            warn(f"{member.root}: {exc} A newer backup may be missing.")
+    if changed:
+        raise WorkspaceError(f"Worktree identity changed at {root}. Refusing to restore.")
+    return None, None
 
 
 def backup_warning(layout) -> str:
@@ -225,6 +313,7 @@ class FolderRecorder(SessionRecorder):
 
         return {
             "timestamp": self._timestamp(),
+            "timestamp_ns": time.time_ns(),
             "rel_path": rel_path,
             "abs_path": str(abs_path),
             "size": stat.size,
@@ -321,8 +410,6 @@ class FolderRecorder(SessionRecorder):
 
     def _timestamp(self) -> str:
         """ISO timestamp for audit records."""
-        import time
-
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def _resolve_path(self, rel_path: str) -> Path | None:

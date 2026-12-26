@@ -61,6 +61,9 @@ class EscalationQueue:
             record["policy_version"] = current_version(self._layout)
         except Exception:  # noqa: BLE001 — bookkeeping must never block an escalation
             pass
+        if self._layout.pin or self._layout.tree_id:
+            from sandbox.connector.sessions import bind_request
+            bind_request(self._layout, record)
         self._atomic_write(self._layout.pending_dir / f"{request_id}.json", record)
         ident = record.get("identity", {}) or {}
         who = ident.get("agent_type", record.get("origin", "agent"))

@@ -68,6 +68,7 @@ def _binding_fingerprint(record: dict[str, Any]) -> str:
         _preview_sha = _preview.get("sha256", "")
 
     binding_data = json.dumps({
+        **({"scope": record["scope"], "exec_folder": record.get("exec_folder")} if "scope" in record else {}),
         "kind": record.get("kind", ""),
         "tool_name": record.get("tool_name", ""),
         "command": record.get("command", ""),
@@ -148,10 +149,19 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     """
     from sandbox.connector.broker import FolderBroker
 
-    if layout.external:
+    if getattr(layout, "git_problem", ""):
+        return {"status": "refused",
+                "reason": "Git worktree problem prevents approval. "
+                          "Resolve the Git problem before approving."}
+
+    if layout.external or layout.tree_id:
         from sandbox.connector.workspace import validate_external
+        from sandbox.connector.worktrees import recheck
         try:
-            validate_external(layout)
+            if layout.external:
+                validate_external(layout)
+            else:
+                recheck(layout)
         except (OSError, RuntimeError, ValueError):
             return {"status": "refused", "reason": "Cannot validate haltwire data for this project."}
     from sandbox.connector.oversight import check_approval
@@ -172,28 +182,47 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     except ImportError:
         pass  # sync module not available; not managed
 
-    # Fail closed before anything is claimed or run: an approval that cannot be signed is invalid.
-    try:
-        pub_hex = ensure_signing_key(layout, reviewer_id)
-    except KeyHomeError as exc:
-        return {"status": "key_unavailable", "reason": str(exc)}
+    # A shared reviewer may first approve in two siblings concurrently.
+    # Serialize key creation and first-use enrollment, including the audit.
+    from contextlib import nullcontext
+    from sandbox.connector.workspace import exclusive, storage
+    from sandbox.connector.worktrees import family
 
-    # ADR 0007 2.2: pin the key on first use from a human surface (CLI/REST API approve).
-    # ADR 0007 2.4: _pin_and_audit raises NotEnrolledError under keys.enrol: explicit
-    # for an unpinned reviewer; that is the single enforcement point.
-    # Fail closed: if the audit record cannot be written, the pin is not created
-    # and the approval is refused (mirrors _audit_rotation).
+    # Check freeze state before claiming anything.
+    from sandbox.connector.worktrees import freeze_state as _freeze_state
+    _fs = _freeze_state(layout)
+    if _fs == "frozen":
+        return {"status": "refused", "reason": "Workspace is frozen. Run haltwire unfreeze first."}
+    if _fs == "unknown":
+        return {"status": "refused",
+                "reason": "Freeze state unknown: cannot verify the workspace is safe. "
+                          "Check storage and run haltwire status."}
+
     try:
-        _pin_and_audit(layout, reviewer_id, pub_hex)
+        lock = exclusive(storage(layout.root) / "reviewers.lock") if layout.tree_id or family(layout) else nullcontext()
+        with lock:
+            pub_hex = ensure_signing_key(layout, reviewer_id)
+            _pin_and_audit(layout, reviewer_id, pub_hex)
     except NotEnrolledError as exc:
         return {"status": "not_enrolled", "reason": str(exc)}
     except KeyHomeError as exc:
         return {"status": "key_unavailable", "reason": str(exc)}
+    except OSError as exc:
+        return {"status": "refused",
+                "reason": f"Cannot acquire reviewer lock: {exc}"}
 
     queue = EscalationQueue(layout)
     rec = queue.claim(request_id, reviewer_id)
     if rec is None:
         return {"status": "not_pending"}
+    from sandbox.connector.sessions import recheck_request
+    try:
+        if rec.get("request_id") != request_id:
+            raise ValueError("Claimed request ID does not match.")
+        recheck_request(layout, rec)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        queue.release(request_id, rec)
+        return {"status": "refused", "reason": str(exc)}
     approved_at = time.time()
 
     oversight = check_approval(layout, rec, reviewer_id, reason)
@@ -208,6 +237,9 @@ async def approve(layout: FolderLayout, request_id: str, reviewer_id: str, reaso
     # Bind local dual approvals too, including a newly raised oversight floor.
     if rec.get("kind") == "command" and rec.get("fp_v") == 2:
         rec["fingerprint"] = _binding_fingerprint(rec)
+    if rec.get("scope") and oversight and oversight["second_reviewer"]:
+        from sandbox.connector.sessions import save_binding
+        save_binding(layout, rec)
 
     # Only approvals that verify AND are for exactly this request count: an
     # altered approval, or a request changed after it was approved, drops out.
@@ -253,7 +285,7 @@ def _get_enforced_approval(layout: FolderLayout) -> dict[str, Any]:
     """
     from sandbox.connector.policy_versions import _verified_bundle_payload
 
-    payload = _verified_bundle_payload(layout)
+    payload = _verified_bundle_payload(layout.policy_owner)
     if payload is None:
         return {}
     return payload.get("approval", {})
@@ -705,10 +737,17 @@ async def apply_external(
     """
     from sandbox.connector.broker import FolderBroker
 
-    if layout.external:
+    # A Git problem blocks approvals but not denies.
+    _git_problem = getattr(layout, "git_problem", "")
+
+    if layout.external or layout.tree_id:
         from sandbox.connector.workspace import validate_external
+        from sandbox.connector.worktrees import recheck
         try:
-            validate_external(layout)
+            if layout.external:
+                validate_external(layout)
+            else:
+                recheck(layout)
         except (OSError, RuntimeError, ValueError):
             return {"status": "refused", "reason": "Cannot validate haltwire data for this project."}
 
@@ -729,7 +768,7 @@ async def apply_external(
 
     # Load verified state (H2, M2, C6, C7 -- ADR 0010 s2)
     from sandbox.connector.sync.verified_state import load_verified_state
-    vs = load_verified_state(layout)
+    vs = load_verified_state(layout.policy_owner)
 
     # Verified state required for approvals; denies may still apply without it
     reg = vs.registry if vs else None
@@ -921,6 +960,12 @@ async def apply_external(
         queue.finish(request_id, result)
         return {"status": "denied", "refusals": refusals}
 
+    # Git problem blocks approvals (denies above still apply).
+    if _git_problem:
+        return {"status": "refused", "refusals": refusals,
+                "reason": "Git worktree problem prevents approval. "
+                          "Resolve the Git problem before approving."}
+
     # No verified state and no denies: fail closed
     if vs is None:
         return {"status": "awaiting_second", "approvals": 0, "refusals": refusals}
@@ -1023,7 +1068,7 @@ async def apply_external(
 
     # H1 C4: recompute fingerprint on the CLAIMED copy
     claimed_fp = _binding_fingerprint(claimed_rec)
-    if claimed_fp != expected_fp:
+    if claimed_fp != expected_fp or claimed_rec.get("request_id") != request_id:
         # TOCTOU: record was edited between read and claim
         queue.release(request_id, claimed_rec)
         return {"status": "changed", "refusals": refusals}
