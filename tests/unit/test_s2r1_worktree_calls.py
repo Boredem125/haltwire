@@ -670,7 +670,7 @@ def test_foreign_policy(project, case):
         policy = presets.build("solo")
         policy.deny_tools = ["Bash", "PowerShell"]
         save_policy(policy, layout.policy_file)
-        reason = f"Destination policy at {wt} does not allow this call."
+        reason = f"Destination policy at {wt} [DENY_TOOL]: Tool Bash is denied by policy."
     elif case == "ask":
         command = _copy(project.root)
         reason = f"Destination policy at {wt} does not allow this call."

@@ -624,6 +624,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
             _classify_layout.policy_owner = layout.policy_owner
     result = classify(
         tool_name, tool_input, policy, _classify_layout, cwd=cwd, blocklist=_blocklist(),
+        shell_origin=payload.get("_shell_origin"),
     )
     # A nested checkout must also respect the enclosing project's protected paths.
     if (tool_name in _WRITE_TOOLS and _classify_layout.root != layout.policy_owner.root

@@ -217,6 +217,11 @@ haltwire policy templates
 
 Folders set up before 0.1.9 keep their policy and ask more often until you switch.
 
+## Block tools
+
+Set the top-level `deny_tools` field in `.sandbox/policy.json` to a list of exact tool names, such as `["Write", "Bash"]`.
+For Codex, Antigravity and Gemini shell calls, either `Bash` or `PowerShell` blocks both shells, and the host's original tool name also works.
+
 ## Block files from being read
 
 Add the files to `read.deny_globs` in `.sandbox/policy.json`. It works from the next tool call:

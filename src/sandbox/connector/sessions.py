@@ -415,7 +415,7 @@ def _same_group(tree_main: Path, layout: FolderLayout) -> bool:
 
 def destination_policy(layout: FolderLayout, payload: dict, policy):
     """Tighten the launch policy. Never issue a grant on behalf of a second project."""
-    from sandbox.connector.classify import classify
+    from sandbox.connector.classify import ShellOrigin, classify
     from sandbox.connector.policy import FolderPolicy
     from sandbox.connector.policy_versions import enforced_policy, meet
     from sandbox.connector.sync.state import is_managed
@@ -423,6 +423,15 @@ def destination_policy(layout: FolderLayout, payload: dict, policy):
     cwd = _absolute(payload.get("cwd"), "cwd")
     args = payload.get("tool_input") or {}
     tool = payload["tool_name"]
+    origin = payload.get("_shell_origin")
+
+    def check_destination(root, second, destination):
+        result = classify(tool, args, second, destination, cwd=str(cwd), shell_origin=origin)
+        if result.reason_code == "DENY_TOOL" and isinstance(origin, ShellOrigin):
+            raise WorkspaceError(f"Destination policy at {root} [DENY_TOOL]: {result.reason}")
+        if result.verdict in ("deny", "escalate"):
+            raise WorkspaceError(f"Destination policy at {root} does not allow this call.")
+
     targets = {cwd}
     for name in ("file_path", "notebook_path", "path"):
         value = args.get(name)
@@ -486,8 +495,7 @@ def destination_policy(layout: FolderLayout, payload: dict, policy):
             # Classify with the worktree root so files inside it are inside the project.
             _wt_layout = FolderLayout(root, base=main_lo.base)
             _wt_layout.policy_owner = main_lo.policy_owner
-            if classify(tool, args, second, _wt_layout, cwd=str(cwd)).verdict in ("deny", "escalate"):
-                raise WorkspaceError(f"Destination policy at {root} does not allow this call.")
+            check_destination(root, second, _wt_layout)
             policy = FolderPolicy.model_validate(meet(policy.model_dump(), second.model_dump()))
             continue
         if other.root == layout.root or other.root in seen:
@@ -517,8 +525,7 @@ def destination_policy(layout: FolderLayout, payload: dict, policy):
         second, info = enforced_policy(other)
         if second.semantic.governance_policy or info.get("bundle_enforced"):
             raise WorkspaceError(f"Destination {root} requires its own governance review.")
-        if classify(tool, args, second, other, cwd=str(cwd)).verdict in ("deny", "escalate"):
-            raise WorkspaceError(f"Destination policy at {root} does not allow this call.")
+        check_destination(root, second, other)
         policy = FolderPolicy.model_validate(meet(policy.model_dump(), second.model_dump()))
     layout.verified_worktrees = vwts
     layout.destinations = tuple(sorted(map(str, seen)))

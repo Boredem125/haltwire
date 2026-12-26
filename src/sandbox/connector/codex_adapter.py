@@ -66,6 +66,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from sandbox.connector.classify import ShellOrigin
 from sandbox.connector.hook_eval import pre_tool_use
 from sandbox.connector.layout import FolderLayout
 
@@ -289,7 +290,8 @@ def to_claude(payload: dict[str, Any]) -> dict[str, Any]:
             raise BadInput("Bash tool_input.command missing or not a string")
         if _APPLY_PATCH_RE.search(cmd):
             raise ShellPatch(SHELL_PATCH_REASON)
-        return {"tool_name": _shell_tool(), "tool_input": {"command": cmd}, **base}
+        return {"tool_name": _shell_tool(), "tool_input": {"command": cmd},
+                "_shell_origin": ShellOrigin.CODEX, **base}
 
     # apply_patch tool
     if name == "apply_patch":

@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from sandbox.connector.classify import ShellOrigin
 from sandbox.connector.hook_eval import pre_tool_use
 from sandbox.connector.layout import FolderLayout
 
@@ -167,7 +168,9 @@ def _antigravity(payload: dict[str, Any]) -> dict[str, Any]:
         root = os.getcwd()
     cwd = root
 
+    metadata = {}
     if name == "run_command":
+        metadata["_shell_origin"] = ShellOrigin.ANTIGRAVITY
         tool, tin = _shell_tool(), {"command": args.get("CommandLine", "")}
         cwd = _abs(args.get("Cwd"), root) or root
     elif name in {"write_to_file", "write_file"}:
@@ -223,7 +226,7 @@ def _antigravity(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {"tool_name": tool, "tool_input": tin, "cwd": cwd, "workspace": root,
             "session_id": str(payload.get("conversationId", "")),
-            "agent_type": "antigravity-cli"}
+            "agent_type": "antigravity-cli", **metadata}
 
 
 # ------------------------------------------------------------- Gemini CLI
@@ -240,7 +243,9 @@ def _gemini(payload: dict[str, Any]) -> dict[str, Any]:
         root = os.environ.get("GEMINI_CWD") or os.getcwd()
     cwd = root
 
+    metadata = {}
     if name == "run_shell_command":
+        metadata["_shell_origin"] = ShellOrigin.GEMINI
         tool, tin = _shell_tool(), {"command": args.get("command", "")}
         cwd = _abs(args.get("dir_path"), root) or root
     elif name == "write_file":
@@ -270,7 +275,7 @@ def _gemini(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {"tool_name": tool, "tool_input": tin, "cwd": cwd, "workspace": root,
             "session_id": str(payload.get("session_id", "")),
-            "agent_type": "gemini-cli"}
+            "agent_type": "gemini-cli", **metadata}
 
 
 def to_claude(flavour: str, payload: dict[str, Any]) -> dict[str, Any]:

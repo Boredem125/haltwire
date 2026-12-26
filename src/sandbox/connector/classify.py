@@ -31,6 +31,7 @@ import re
 import string
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import lru_cache
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -152,6 +153,14 @@ def _host_allowed(host: str, allow_hosts: list[str]) -> bool:
     return False
 
 
+class ShellOrigin(StrEnum):
+    """Only an adapter can supply this type. JSON input yields plain strings."""
+
+    CODEX = "Bash"
+    ANTIGRAVITY = "run_command"
+    GEMINI = "run_shell_command"
+
+
 def classify(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -160,16 +169,22 @@ def classify(
     *,
     cwd: str | None = None,
     blocklist: Any = None,
+    shell_origin: ShellOrigin | None = None,
 ) -> Classification:
     """Classify one tool call. Pure — decides, never acts."""
     base = cwd or str(layout.root)
 
-    # Explicit tool denial always wins.
-    if tool_name in policy.deny_tools:
-        return Classification(
-            "deny", "", reason=f"Tool {tool_name} is denied by policy.",
-            reason_code="DENY_TOOL",
-        )
+    # Translation adds denial names only. Keep the selected shell for parsing.
+    deny_names = {tool_name}
+    if tool_name in _SHELL_TOOLS and isinstance(shell_origin, ShellOrigin):
+        deny_names.update(_SHELL_TOOLS)
+        deny_names.add(shell_origin.value)
+    for entry in policy.deny_tools:
+        if entry in deny_names:
+            return Classification(
+                "deny", "", reason=f"Tool {entry} is denied by policy.",
+                reason_code="DENY_TOOL",
+            )
 
     if tool_name in _SHELL_TOOLS:
         return _classify_shell(tool_input, policy, blocklist,
