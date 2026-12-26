@@ -160,7 +160,7 @@ def test_the_administrator_step_ignores_the_environment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cm.subprocess, "run", record)
     cm._lock(tmp_path)
-    assert len(started) == 2
+    assert len(started) == 3  # owner, reset, rights
     for exe in started:
         assert Path(exe).is_file() and tmp_path not in Path(exe).parents
         assert cm._owner_is_admin(Path(exe))
