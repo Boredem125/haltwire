@@ -41,7 +41,7 @@ def test_an_empty_part_stops_the_job():
 @pytest.mark.parametrize("job", sorted(JOBS))
 def test_the_workflow_starts_every_part_on_every_system(job):
     matrix = JOBS[job]["strategy"]["matrix"]
-    assert set(matrix["os"]) == {"windows-latest", "ubuntu-latest"} and "exclude" not in matrix
+    assert set(matrix["os"]) == {"windows-latest", "ubuntu-latest", "macos-latest"} and "exclude" not in matrix
     text = "\n".join(step.get("run", "") for step in JOBS[job]["steps"])
     counts = re.findall(r"part\.py \$\{\{ matrix\.part \}\}/(\d+)", text)
     assert len(counts) == 1 and matrix["part"] == list(range(1, int(counts[0]) + 1))

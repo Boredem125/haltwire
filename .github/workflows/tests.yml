@@ -1,6 +1,6 @@
 # Test suite on every push and pull request.
 #
-#   pytest                full suite, Windows + Linux, Python 3.12, editable
+#   pytest                full suite, Windows + Linux + macOS, Python 3.12, editable
 #                         install with the dev extras (the dev-box setup)
 #   connector-standalone  `pip install .` with no extras, then only the
 #                         connector (Class C) tests: the OSS connector must
@@ -41,13 +41,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         part: [1, 2, 3]
         include:
           # Windows-path tests, POSIX variant pending (A): they hard-code
           # C:\... paths, which on POSIX are relative names inside the folder.
-          # Linux only; Windows runs them with no deselection. Task T12.
+          # Linux and macOS only; Windows runs them with no deselection. Task T12.
           - os: ubuntu-latest
+            deselect: >-
+              --deselect tests/unit/test_classify.py::test_write_outside_folder_denied_by_default
+              --deselect tests/unit/test_classify.py::test_read_outside_folder_observed
+              --deselect tests/unit/test_hook_eval_m4.py::test_read_outside_is_observed_not_blocked
+              --deselect tests/unit/test_hook_eval_m4.py::test_write_outside_denied_with_pointer
+              --deselect tests/unit/test_hook_eval_m4.py::test_risk_upgrades_sensitive_read_from_observe_to_escalate
+              --deselect tests/unit/test_tw_agent.py::TestPathConfinement::test_windows_absolute_rejected
+          - os: macos-latest
             deselect: >-
               --deselect tests/unit/test_classify.py::test_write_outside_folder_denied_by_default
               --deselect tests/unit/test_classify.py::test_read_outside_folder_observed
@@ -111,10 +119,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         part: [1, 2, 3]
         include:
           - os: ubuntu-latest
+            deselect: >-
+              --deselect tests/unit/test_classify.py::test_write_outside_folder_denied_by_default
+              --deselect tests/unit/test_classify.py::test_read_outside_folder_observed
+              --deselect tests/unit/test_hook_eval_m4.py::test_read_outside_is_observed_not_blocked
+              --deselect tests/unit/test_hook_eval_m4.py::test_write_outside_denied_with_pointer
+              --deselect tests/unit/test_hook_eval_m4.py::test_risk_upgrades_sensitive_read_from_observe_to_escalate
+              --deselect tests/unit/test_tw_agent.py::TestPathConfinement::test_windows_absolute_rejected
+          - os: macos-latest
             deselect: >-
               --deselect tests/unit/test_classify.py::test_write_outside_folder_denied_by_default
               --deselect tests/unit/test_classify.py::test_read_outside_folder_observed
