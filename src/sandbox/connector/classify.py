@@ -1465,6 +1465,7 @@ def _analyse(command: str, shell: str, deadline: shellwords.Deadline, depth: int
     return None, reasons
 
 
+@shellwords.no_garbage_collection()
 def analyse_shell(command: str, shell: str = "bash", cwd: str = "") -> ShellAnalysis:
     """Static analysis of one shell command line (D0b). Never raises.
 

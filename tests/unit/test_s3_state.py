@@ -22,6 +22,7 @@ windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows access lis
 real_base = rt.base_python
 real_smoke = rt.smoke
 real_rights = cm._user_can_change
+real_lock = cm._lock
 real_interpreter = rt.interpreter
 ADMINS, SYSTEM, USERS, EVERYONE = "*S-1-5-32-544", "*S-1-5-18", "*S-1-5-32-545", "*S-1-1-0"
 
@@ -47,10 +48,27 @@ def icacls(path, *args):
 def test_real_rights(tmp_path, extra, writable):
     folder = tmp_path / "folder"
     folder.mkdir()
+    icacls(folder, "/reset")
     icacls(folder, "/inheritance:r", "/grant:r", ADMINS + ":(OI)(CI)F", SYSTEM + ":(OI)(CI)F")
     if extra:
         icacls(folder, *extra)
     assert cm._user_can_change(folder) is writable, icacls(folder)
+
+
+@windows
+@pytest.mark.parametrize("name", ["folder", "file"])
+def test_the_lock_leaves_no_entry_from_before(tmp_path, monkeypatch, name):
+    """Windows Server gives a new folder the rights of its parent without marking them as
+    inherited. /inheritance:r keeps such entries, and the installation then refused itself."""
+    path = tmp_path / name
+    path.mkdir() if name == "folder" else path.write_text("x")
+    icacls(path, "/grant", "*S-1-3-4:F", EVERYONE + ":M")  # owner rights
+    run = subprocess.run
+    monkeypatch.setattr(cm.subprocess, "run", lambda argv, **options: run(  # only an administrator can
+        [argv[0], argv[1]] if "/setowner" in argv else argv, **options))
+    real_lock(path)
+    assert not cm._user_can_change(path), icacls(path)
+    assert cm._writable_acl(path, 0x1)  # everybody can still read it
 
 
 @windows
@@ -281,6 +299,7 @@ def test_real_rights_after_an_upgrade(tree, monkeypatch):
 
     def lock(path):
         kind = "(OI)(CI)" if path.is_dir() else ""
+        icacls(path, "/reset")
         icacls(path, "/inheritance:r", "/grant:r", f"{ADMINS}:{kind}F", f"{SYSTEM}:{kind}F",
                f"{USERS}:{kind}RX", f"*{me}:{kind}F")
 

@@ -1,3 +1,5 @@
+import gc
+import time
 from unittest.mock import patch
 
 import pytest
@@ -20,6 +22,47 @@ def test_clock_pause_does_not_deny_simple_command(shell, cmd, monkeypatch):
         assert shellwords.lex(cmd, shell).segments
         denied = classify.analyse_shell("cat .sandbox/state/task.txt", shell).deny
         assert denied and denied[0] == "SANDBOX_PROTECT"
+
+
+def test_garbage_collection_does_not_deny_a_simple_command(monkeypatch):
+    """A long-running process: one collection costs more than the limit, and one is always due."""
+    analyse, armed, seen = classify._analyse, [], []
+
+    def start(*args, **kwargs):  # the limit counts from here on
+        armed.append(True)
+        gc.set_threshold(1, 1, 1)
+        return analyse(*args, **kwargs)
+
+    def collect(phase, info):
+        if phase == "start" and armed and not seen:
+            seen.append(info)
+            end = time.thread_time() + 0.12
+            while time.thread_time() < end:
+                pass
+
+    monkeypatch.setattr(classify, "_analyse", start)
+    old = gc.get_threshold()
+    gc.callbacks.append(collect)
+    try:
+        answer = classify.analyse_shell("git status")
+        [[] for _ in range(100)]
+    finally:
+        gc.set_threshold(*old)
+        gc.callbacks.remove(collect)
+    assert answer.deny is None
+    assert seen  # it was only put off
+
+
+@pytest.mark.parametrize("command", ["git status", "echo 'open", "cat .sandbox/state/task.txt"])
+def test_garbage_collection_stays_as_it_was(command):
+    try:
+        for state in (gc.disable, gc.enable):
+            state()
+            before = gc.isenabled()
+            classify.analyse_shell(command)
+            assert gc.isenabled() is before
+    finally:
+        gc.enable()
 
 
 def test_cpu_limit_still_enforced_at_end(monkeypatch):

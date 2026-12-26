@@ -12,8 +12,10 @@ in one word, 100 ms of thread CPU time and a fixed elapsed-time ceiling.
 """
 from __future__ import annotations
 
+import gc
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 MAX_BYTES = 32 * 1024
@@ -33,6 +35,19 @@ class Deadline:
     def exclude_lookup_cpu(self, started: float) -> None:
         """Credit only the lookup's thread CPU. The shared wall deadline never moves."""
         self.cpu += time.thread_time() - started
+
+
+@contextmanager
+def no_garbage_collection():
+    """In a long-running process one collection can cost more than the whole CPU limit, and an
+    ordinary command was refused for it. The input is bounded, so it can wait until the end."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 class Bound(Exception):

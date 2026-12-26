@@ -257,7 +257,9 @@ def _lock(path: Path) -> None:
         return
     icacls = str(_system32() / "icacls.exe")
     inherit = "(OI)(CI)" if path.is_dir() else ""
-    for args in (["/setowner", "*S-1-5-32-544"],
+    # /inheritance:r keeps entries that aren't marked as inherited, and Windows Server doesn't
+    # mark all of them. /reset first removes every entry that is not the parent's.
+    for args in (["/setowner", "*S-1-5-32-544"], ["/reset"],
                  ["/inheritance:r", "/grant:r", f"*S-1-5-32-544:{inherit}F",
                   f"*S-1-5-18:{inherit}F", f"*S-1-5-32-545:{inherit}RX"]):
         done = subprocess.run([icacls, str(path), *args], capture_output=True, text=True)  # noqa: S603
