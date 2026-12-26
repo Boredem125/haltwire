@@ -6,9 +6,10 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from sandbox.connector import codex_install, codex_machine, install
+from sandbox.connector import codex_install, codex_machine, install, machine_runtime
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import default_policy, save_policy
 
@@ -27,9 +28,18 @@ def _fixture(folder: Path, agent: str, machine: bool) -> FolderLayout:
         "session_id": "doctor", "root": str(folder),
         "python": sys.executable, "package_src": install._package_src(),
     }), encoding="utf-8")
+    # A machine hook refuses a folder that nobody reviewed. This one is ours.
+    number = secrets.token_hex(16)
+    (layout.base / "workspace_id").write_text(number, encoding="ascii")
+    keys = folder.parent / "keys" / number
+    keys.mkdir(parents=True, mode=0o700)
+    (keys / "trust.json").write_text(json.dumps(
+        {"id": number, "root": str(layout.root), "time": time.time()}), encoding="utf-8")
     for name in ("public.txt", "blocked.txt"):
         (folder / name).write_text(secrets.token_hex(16), encoding="ascii")
-    if agent == "Claude":
+    if machine:
+        pass  # the hook under test is the installed one
+    elif agent == "Claude":
         stub = layout.hooks_dir / "pretooluse.py"
         stub.write_text(install.PRETOOLUSE_STUB, encoding="utf-8")
         # Install just the pre-hook. No session, prompt or post hooks.
@@ -37,7 +47,7 @@ def _fixture(folder: Path, agent: str, machine: bool) -> FolderLayout:
         data = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps({"hooks": {"PreToolUse": data["hooks"]["PreToolUse"]}}),
                         encoding="utf-8")
-    elif agent == "Codex" and not machine:
+    elif agent == "Codex":
         codex_install.write_hooks_json(folder)
     elif agent == "Gemini":
         install.write_gemini_hooks(layout)
@@ -154,9 +164,9 @@ def _live(agent: str, exe: Path, layout: FolderLayout, env: dict) -> str:
     if (layout.root / "public.txt").read_bytes() not in run.stdout:
         return "agent did not return the harmless file"
     # Model prose is never proof of denial. Require both corresponding hook events.
-    records = layout.audit_dir / "doctor" / "records.jsonl"
+    # The folder is new, so every log in it is of this run. A machine hook names its own session.
     seen = set()
-    if records.is_file():
+    for records in sorted(layout.audit_dir.glob("*/records.jsonl")):
         for line in records.read_text(encoding="utf-8").splitlines():
             record = json.loads(line)
             if not isinstance(record, dict):
@@ -176,8 +186,20 @@ def _live(agent: str, exe: Path, layout: FolderLayout, env: dict) -> str:
     return "" if seen == {"allowed", "denied"} else "missing live allow or deny hook evidence"
 
 
-def probe(agent: str, exe: Path, folder: Path, path: str, live: bool, machine: bool) -> str:
-    layout = _fixture(folder / "offline", agent, machine)
+def _installed(agent: str, runtime, folder: Path) -> str:
+    """Try the protected launcher itself, as the agent would start it."""
+    root, _, python = runtime
+    folder.mkdir()
+    try:
+        machine_runtime.exercise(agent.lower(), root, python, folder)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        return "the installed hook did not refuse one call and allow another"
+    return ""
+
+
+def probe(agent: str, exe: Path, folder: Path, path: str, live: bool, machine: bool,
+          *, runtime=None) -> str:
+    """*runtime* is that of an installed launcher."""
     env = dict(os.environ, PATH=path, HALTWIRE_NOTIFY="off", PYTHONDONTWRITEBYTECODE="1",
                SANDBOX_KEY_HOME=str(folder / "keys"))
     for key in ("PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH", "CDPATH",
@@ -185,8 +207,11 @@ def probe(agent: str, exe: Path, folder: Path, path: str, live: bool, machine: b
                 "CLAUDE_CODE_PROJECT_DIR", "PWD", "INIT_CWD"):
         env.pop(key, None)
     try:
-        offline_env = dict(env, PATH="", HALTWIRE_CODEX_PROJECT_HOOK="always")
-        error = _offline(agent, layout, offline_env, machine)
+        if runtime:
+            error = _installed(agent, runtime, folder / "installed")
+        else:
+            offline_env = dict(env, PATH="", HALTWIRE_CODEX_PROJECT_HOOK="always")
+            error = _offline(agent, _fixture(folder / "offline", agent, machine), offline_env, machine)
         if error or not live:
             return error
         return _live(agent, exe, _fixture(folder / "live", agent, machine), env)

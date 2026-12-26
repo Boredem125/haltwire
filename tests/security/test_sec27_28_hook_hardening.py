@@ -361,7 +361,7 @@ def test_doctor_ok_on_safe_layout_and_flags_unsafe(tmp_path, doctor_claude):
 
     init(tmp_path, claude=True, mcp=False)
     r = CliRunner().invoke(doctor_cmd, [str(tmp_path)])
-    assert r.exit_code == 0 and "Claude: protected" in r.output, r.output
+    assert r.exit_code == 0 and "Claude: covered" in r.output, r.output
     assert not r.output.startswith("OK")
     assert r.output.rstrip().endswith("Result: checks passed")
     # package_src moved into the root -> unsafe

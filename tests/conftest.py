@@ -30,11 +30,12 @@ def _notify_off(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_real_codex_machine_hook(tmp_path_factory, monkeypatch):
-    """A machine-wide Codex hook installed on this computer must not change a test: look for it
+    """A machine-wide hook installed on this computer must not change a test: look for it
     in an empty place, and have hooks started as subprocesses judge every call themselves."""
-    from sandbox.connector import codex_machine
+    from sandbox.connector import codex_machine, machine_install
 
     nowhere = tmp_path_factory.mktemp("codexsys") / "absent"
+    monkeypatch.setattr(machine_install, "managed", lambda: nowhere / "ClaudeCode")
     monkeypatch.setattr(codex_machine, "system_folders", lambda: [nowhere])
     monkeypatch.setenv("HALTWIRE_CODEX_PROJECT_HOOK", "always")
 

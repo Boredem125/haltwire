@@ -67,7 +67,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.connector.classify import ShellOrigin
-from sandbox.connector.hook_eval import pre_tool_use
+from sandbox.connector.hook_eval import _input_problem, pre_tool_use
 from sandbox.connector.layout import FolderLayout
 
 CODEX = "codex"
@@ -451,26 +451,45 @@ async def _evaluate_patch(
     return result
 
 
-def _machine_hook_decides() -> bool:
-    """True if a machine-wide haltwire hook judges this call too. Only a locked one
-    counts: an agent could write a fake one into an unlocked folder to silence us.
-    HALTWIRE_CODEX_PROJECT_HOOK=always can only add a check, never remove one."""
-    if os.environ.get("HALTWIRE_CODEX_PROJECT_HOOK") == "always":
-        return False
-    try:
-        from sandbox.connector.codex_machine import state
+def _machine_route() -> str:
+    """How this project hook works with a machine-wide haltwire hook.
 
-        return state() == "locked"
+    "alone": judge the call here. Only a locked machine hook counts: an agent could
+    write a fake one into an unlocked folder to silence us.
+    "shared": the machine hook pins sessions, so both judge the call with that pin.
+    "aside": a machine hook of 0.1.8 to 0.1.12 never sees SessionStart, so there is no
+    pin to share; it judges alone, and one hold per call is enough.
+    HALTWIRE_CODEX_PROJECT_HOOK=always can only add a check, never remove one."""
+    try:
+        from sandbox.connector import machine_state
+
+        if machine_state.codex() != "locked":
+            return "alone"
+        if machine_state.codex_sessions():
+            return "shared"
     except Exception:  # noqa: BLE001 - can't tell: judge the call here
-        return False
+        return "alone"
+    return "alone" if os.environ.get("HALTWIRE_CODEX_PROJECT_HOOK") == "always" else "aside"
+
+
+async def _evaluate_shared(raw: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return _deny_hso(BAD_INPUT_REASON)
+    if detect(payload) is None or _input_problem(payload):
+        return _deny_hso(BAD_INPUT_REASON)
+    from sandbox.connector.machine_hook import pre
+
+    return await pre(CODEX, payload, project=True)
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     log_path = argv[argv.index("--log") + 1] if "--log" in argv[:-1] else None
     real_stdout = sys.stdout
-    if "--machine" not in argv and _machine_hook_decides():
-        # Codex runs both hooks; one hold per call is enough.
+    route = "alone" if "--machine" in argv else _machine_route()
+    if route == "aside":
         real_stdout.write(json.dumps(_no_decision()))
         real_stdout.flush()
         return 0
@@ -503,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             result = _deny_hso(BAD_INPUT_REASON)
         else:
             with contextlib.redirect_stdout(sys.stderr):
-                result = asyncio.run(evaluate(raw))
+                result = asyncio.run(_evaluate_shared(raw) if route == "shared" else evaluate(raw))
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"SANDBOX: adapter internal error: {exc}\n")
         sys.stderr.flush()

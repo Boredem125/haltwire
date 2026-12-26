@@ -14,19 +14,22 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
-from sandbox.connector import codex_install, codex_machine, install
+from sandbox.connector import badge, codex_install, codex_machine, install, machine_install
 from sandbox.connector.doctor_probe import probe
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import FolderPolicy
 
 _AGENTS = {"Claude": "claude", "Codex": "codex", "Gemini": "gemini",
            "Antigravity": "agy", "OpenCode": "opencode"}
-_INIT = {"Claude": "", "Codex": " --codex-machine", "Gemini": " --gemini",
-         "Antigravity": " --agy"}
+_INIT = {"Gemini": " --gemini", "Antigravity": " --agy"}
 
 
 class Uncertain(Exception):
     """Only fixed diagnostics, never exception text from a settings parser."""
+
+
+OTHER_INSTALL = "UNSAFE LAYOUT: session points to another or missing haltwire installation"
+INSIDE = "UNSAFE LAYOUT: install haltwire outside the project"
 
 
 def _checkout(folder: Path) -> Path | None:
@@ -126,17 +129,13 @@ def _stub(file: Path, expected: str) -> bool:
 
 
 def _managed() -> list[Path]:
-    if sys.platform == "win32":
-        base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ClaudeCode"
-    elif sys.platform == "darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    else:
-        base = Path("/etc/claude-code")
+    base = machine_install.managed()
     dropins = base / "managed-settings.d"
     return [base / "managed-settings.json", *sorted(dropins.glob("*.json"))]
 
 
-def _claude(lo: FolderLayout, warnings: list[str]) -> str:
+def _claude(lo: FolderLayout, warnings: list[str], python: str = sys.executable) -> str:
+    """Why the project's own hook does not work, or "". *python* starts it."""
     user = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     sources = [(user / "settings.json", "user .claude/settings.json")]
     sources += [(lo.root / rel, rel) for rel in reversed(install._SETTINGS_CANDIDATES)]
@@ -157,7 +156,7 @@ def _claude(lo: FolderLayout, warnings: list[str]) -> str:
             if group.get(install._MARKER) is not True:
                 continue
             stub = lo.hooks_dir / "pretooluse.py"
-            expected = {"type": "command", "command": sys.executable,
+            expected = {"type": "command", "command": python,
                         "args": ["-I", str(stub)], "timeout": 600, "onFailure": "block"}
             if group != {install._MARKER: True, "matcher": "*", "hooks": [expected]}:
                 return f"UNSAFE LAYOUT: wrong haltwire command or hook options in {label}"
@@ -166,7 +165,7 @@ def _claude(lo: FolderLayout, warnings: list[str]) -> str:
             found = True
     if disabled:
         return f"disableAllHooks is true in {disabled}"
-    return "" if found else "UNSAFE LAYOUT: no connector PreToolUse hook in Claude settings"
+    return "" if found else "no connector PreToolUse hook in Claude settings"
 
 
 def _codex_file(file: Path, label: str) -> list:
@@ -177,40 +176,34 @@ def _codex_file(file: Path, label: str) -> list:
     return _groups(data, "PreToolUse", label)
 
 
-def _codex(lo: FolderLayout) -> tuple[str, bool]:
-    system = codex_machine.hooks_file()
-    managed = _codex_file(system, "system hooks.json")
-    machine = False
-    if any(codex_machine._is_ours(group) for group in managed):
-        cmd, windows = codex_machine._command()
-        hook = dict(type="command", command=cmd, timeout=codex_install._HOOK_TIMEOUT,
-                    onFailure="block")
-        if windows:
-            hook["commandWindows"] = windows
-        if ({"hooks": [hook]} not in managed or codex_machine.state() != "locked"
-                or not _stub(codex_machine.starter_file(),
-                             codex_machine._STARTER % repr(install._package_src()))):
-            return "missing, different or unlocked machine haltwire hook", False
-        machine = True
+def _codex_configs(lo: FolderLayout):
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    groups = []
-    for folder, label in ((system.parent, "system"), (home, "user"), (lo.root / ".codex", "project")):
-        config = _read(folder / "config.toml", f"{label} Codex config.toml")
+    for folder, label in ((codex_machine.hooks_file().parent, "system"), (home, "user"),
+                          (lo.root / ".codex", "project")):
+        yield folder, label, _read(folder / "config.toml", f"{label} Codex config.toml")
+
+
+def codex_switch(lo: FolderLayout) -> str:
+    """The setting that switches Codex hooks off, or ""."""
+    for _, label, config in _codex_configs(lo):
         features = config.get("features", {})
         if not isinstance(features, dict):
             raise Uncertain(f"invalid {label} Codex config.toml")
         if features.get("hooks") is False or features.get("codex_hooks") is False:
-            return f"hooks disabled in {label} Codex config.toml", machine
+            return f"hooks disabled in {label} Codex config.toml"
+    return ""
+
+
+def codex_group(lo: FolderLayout, *, any_install: bool) -> bool:
+    """Is the project's own hook entered, by this or by *any_install* of haltwire?"""
+    groups = []
+    for folder, label, config in _codex_configs(lo):
         groups.extend(_groups(config, "PreToolUse", f"{label} config.toml"))
         if label != "system":
             groups.extend(_codex_file(folder / "hooks.json", f"{label} .codex/hooks.json"))
-    if machine:
-        return "", True
-    if codex_install._haltwire_matcher_group(lo.root) not in groups:
-        return "missing or different haltwire hook in Codex settings", False
-    if not _stub(lo.hooks_dir / codex_install._STUB_NAME, codex_install._stub_content()):
-        return "missing or modified Codex haltwire stub", False
-    return "", False
+    if any_install:
+        return any(codex_install._is_haltwire_group(group) for group in groups)
+    return codex_install._haltwire_matcher_group(lo.root) in groups
 
 
 def _gemini_system() -> tuple[Path, Path]:
@@ -262,23 +255,30 @@ def _google(lo: FolderLayout, agent: str) -> str:
     return "" if found else "missing or different haltwire hook in Gemini settings"
 
 
-def _layout(lo: FolderLayout, warnings: list[str]) -> str:
-    if not lo.exists():
-        return "no .sandbox in this folder or its parents"
+def structure(lo: FolderLayout) -> str:
+    """A fault that stops every hook in this folder, or ""."""
     for folder in (lo.base, lo.hooks_dir):
         if folder.is_symlink() or folder.is_junction():
             return "UNSAFE LAYOUT: redirected runtime directory"
     if not lo.session_file.exists():
         return "UNSAFE LAYOUT: missing .sandbox/session.json"
+    return ""
+
+
+def _layout(lo: FolderLayout, warnings: list[str]) -> str:
+    if not lo.exists():
+        return "no .sandbox in this folder or its parents"
+    if fault := structure(lo):
+        return fault
     session = _read(lo.session_file, ".sandbox/session.json", optional=False)
     try:
         install._refuse_in_root(lo.root)
     except install.InstallLayoutError:
-        return "UNSAFE LAYOUT: install haltwire outside the project"
+        return INSIDE
     if (session.get("python") != sys.executable
             or session.get("package_src") != install._package_src()
             or not Path(sys.executable).is_file()):
-        return "UNSAFE LAYOUT: session points to another or missing haltwire installation"
+        return OTHER_INSTALL
     from sandbox.connector.classify import allow_pattern_gaps
     from sandbox.connector.runners import stale_patterns
 
@@ -303,44 +303,57 @@ def _row(status: str, reason: str, action: str) -> dict:
 
 
 def _check(agent: str, exe: Path, lo: FolderLayout, path: str, folder: Path, live: bool,
-           layout_error: str, warnings: list[str]) -> dict:
-    action = "Run haltwire init" + _INIT[agent] + " from this installation."
-    machine = False
-    version = None
+           warnings: list[str]) -> tuple[dict, dict, str | None]:
+    """Claude or Codex: (row, coverage answer, agent version)."""
+    from sandbox.connector import coverage
+
+    name = agent.lower()
     if agent == "Claude":
-        version = _version(exe, folder, path)
-        if version and version < install._MIN_CLAUDE:
-            warnings.append("Claude Code older than 2.1.295 cannot block hook failures.")
-        error = _claude(lo, warnings)
-        if version and version < install._MIN_CLAUDE:
-            return _row("not protected", "Claude Code older than 2.1.295", "Update Claude Code.")
-        if "disableAllHooks" in error:
-            action = "Review that setting and restart Claude Code."
-    elif agent == "Codex":
-        error, machine = _codex(lo)
-        action = ("Run haltwire init in this folder." if machine else
-                  "Run haltwire init --codex-machine as administrator.")
-    else:
-        error = _google(lo, agent)
-    if layout_error or error:
-        return _row("not protected", layout_error or error, action)
-    if agent == "Claude" and version is None:
-        raise Uncertain("could not determine Claude Code version")
-    failure = probe(agent, exe, folder, path, live, machine)
+        numbers = _version(exe, folder, path)
+    else:  # its files say it. Only --live may start the program.
+        version = coverage.file_version(name, exe)
+        numbers = _version(exe, folder, path) if live and version is None else None
+    if numbers:
+        version = ".".join(map(str, numbers))
+    elif agent == "Claude":
+        version = None
+    found = coverage.agent(name, lo.root, version, full=True, warnings=warnings)
+    private = found["private"]
+    if found["status"] == "not covered":
+        return _row("not protected", found["reason"], found["next"]), found, version
+    if version is None and agent == "Claude" or not private.get("testable") and found["status"] == "unknown":
+        return _row("unknown", found["reason"], found["next"] or "Check the installation and retry."), found, version
+    failure = probe(agent, exe, folder, path, live, found["hook"] != "project",
+                    runtime=private.get("runtime"))
     if failure:
-        if agent in ("Antigravity", "Gemini") and "different haltwire" in failure:
+        found = coverage.failed(found, failure)
+        return _row("not protected", failure, found["next"]), found, version
+    if found["status"] == "unknown":  # Codex keeps its trust in a project to itself
+        return _row("unknown", found["reason"], found["next"]), found, version
+    reason = "allow and deny verified " + ("through the agent in a temporary folder" if live
+                                           else "with the installed hook")
+    runs = ("settings", "agent_run") if live else ("settings",)
+    if problem := coverage.remember(found, version, *runs):
+        warnings.append(problem)
+    return (_row("protected", reason, found["next"] or "Recheck after settings or installation changes."),
+            found, version)
+
+
+def _check_google(agent: str, exe: Path, lo: FolderLayout, path: str, folder: Path, live: bool,
+                  layout_error: str) -> dict:
+    action = "Run haltwire init" + _INIT[agent] + " from this installation."
+    error = layout_error or _google(lo, agent)
+    if error:
+        return _row("not protected", error, action)
+    failure = probe(agent, exe, folder, path, live, False)
+    if failure:
+        if "different haltwire" in failure:
             return _row("not protected", failure,
                         f"Use the haltwire installation in this Python, then run haltwire init{_INIT[agent]}.")
         return _row("not protected", failure, "Check hook trust and restart the agent, then retry.")
-    reason = "allow and deny verified " + ("through the agent in a temporary folder" if live
-                                         else "with this installation's hook")
-    if agent == "Codex" and not machine:
-        trust = "Open Codex in this project, trust the project, then review and trust haltwire in /hooks."
-        if not live:
-            return _row("unknown", "trust not confirmed",
-                        f"{trust} Or run haltwire init --codex-machine as administrator.")
-        return _row("protected", reason, trust)
-    return _row("protected", reason, "Recheck after settings or installation changes.")
+    return _row("protected", "allow and deny verified " + (
+        "through the agent in a temporary folder" if live else "with this installation's hook"),
+        "Recheck after settings or installation changes.")
 
 
 @contextmanager
@@ -379,26 +392,27 @@ def report(start: Path, live: bool) -> dict:
             roots.add(checkout)
     path = _path(roots)
     warnings: list[str] = []
-    rows = {}
+    from sandbox.connector import coverage
+
+    rows, covers = {}, {}
     uncertain = ""
     try:
         layout_error = _layout(lo, warnings)
     except Uncertain as exc:
         uncertain = str(exc)
         layout_error = ""
-    if layout_error or uncertain:
-        warnings.append(layout_error or uncertain)
+    if uncertain:
+        warnings.append(uncertain)
     for agent, name in _AGENTS.items():
         try:
             exe = _program(name, path, roots)
             if exe is None:
-                if agent == "Claude" and lo.exists():
-                    try:
-                        warning = _claude(lo, warnings)
-                        if warning:
-                            warnings.append(warning)
-                    except Uncertain as exc:
-                        warnings.append(str(exc))
+                if agent in ("Claude", "Codex"):
+                    # Its app or extension can be there without the command.
+                    found = coverage.hook(name, lo.root, full=True, warnings=warnings)
+                    if agent == "Claude" and lo.exists() and found["status"] != "covered":
+                        warnings.append(found["reason"])
+                    covers[agent] = (coverage.agent(name, lo.root, None), None)
                 rows[agent] = _row("not installed", f"{name} not found on safe PATH",
                                    "If installed, add its directory to PATH.")
             elif agent == "OpenCode":
@@ -418,8 +432,10 @@ def report(start: Path, live: bool) -> dict:
                 if any(Path(tempfile.gettempdir()).resolve().is_relative_to(r) for r in roots):
                     raise Uncertain("temporary directory is inside the project")
                 with _temporary_project(warnings) as tmp:
-                    rows[agent] = _check(agent, exe, lo, path, tmp, live,
-                                         layout_error, warnings)
+                    if agent in ("Claude", "Codex"):
+                        rows[agent], *covers[agent] = _check(agent, exe, lo, path, tmp, live, warnings)
+                    else:
+                        rows[agent] = _check_google(agent, exe, lo, path, tmp, live, layout_error)
         except Uncertain as exc:
             action = ("Use a trusted installation outside the project on PATH."
                       if "unsafe" in str(exc) else "Check the file or installation and retry.")
@@ -427,6 +443,9 @@ def report(start: Path, live: bool) -> dict:
         except (OSError, ValueError, TypeError, RuntimeError):
             rows[agent] = _row("unknown", "could not inspect configuration safely",
                                "Check settings, permissions and temporary storage.")
+    if layout_error and not any(found["hook"] != "project" and found["status"] == "covered"
+                                for found, _ in covers.values()):
+        warnings.append(layout_error)
     statuses = {row["status"] for agent, row in rows.items() if agent != "OpenCode"}
     code = 1 if "not protected" in statuses else 2 if "unknown" in statuses else 0
     note = ("Live checks use a temporary project. Verify trust in your working folder." if live
@@ -434,5 +453,14 @@ def report(start: Path, live: bool) -> dict:
     summary = {0: "checks passed", 1: "protection missing", 2: "coverage unknown"}[code]
     if all(row["status"] == "not installed" for row in rows.values()):
         summary = "nothing to check"
+    calls = coverage.last_calls()
+    parts = {}
+    for agent, row in rows.items():
+        # Without an answer of its own, an agent has the one of its row.
+        found, version = covers.get(agent) or (coverage.answer(
+            agent.lower(), {"protected": "covered", "unknown": "unknown"}.get(row["status"], "not covered"),
+            row["reason"], row["next"], hook="project" if row["status"] == "protected" else "none"), None)
+        parts[agent.lower()] = coverage.details(found, version, row["status"] != "not installed", calls)
     return {"agents": rows, "warnings": warnings, "live": live, "note": note,
-            "exit_code": code, "summary": summary}
+            "exit_code": code, "summary": summary, "badge": dict(zip(("state", "reason"), badge.status(lo.root))),
+            "coverage": {"format": 1, "agents": parts}}

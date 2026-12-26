@@ -76,6 +76,11 @@ from sandbox.cli.native_cmds import register as _register_native
 
 _register_native(cli)
 
+# Status line badge (badge / badge on / badge off).
+from sandbox.cli.badge_cmds import register as _register_badge
+
+_register_badge(cli)
+
 
 @cli.command()
 @click.option("--host", default="127.0.0.1", help="Bind host (non-loopback needs both API tokens set)")

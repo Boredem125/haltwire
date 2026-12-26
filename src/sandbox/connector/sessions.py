@@ -1,4 +1,4 @@
-"""Opt-in hook interface. No installed hook invokes this module automatically."""
+"""Resolve and bind machine hook events to their original checkout."""
 from __future__ import annotations
 
 import hashlib
@@ -132,7 +132,9 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
     if agent == "codex" and starting:
         launch = cwd
     key = digest([agent, sid])
-    can_create = source != "compact" and not child and (starting or agent == "claude")
+    can_create = source != "compact" and not child and (
+        starting or agent == "claude" and kind not in ("PostToolUse", "PostToolUseFailure")
+    )
     home = keyhome.key_home_root()
     if home is None:
         raise WorkspaceError("Cannot resolve key home.")
@@ -140,7 +142,9 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
     path = folder / (key + ".json")
     found = _present(path)
     if not found and not can_create:
-        raise WorkspaceError("Missing SessionStart pin. Start the parent session first.")
+        name = "Codex" if agent == "codex" else "Claude Code"
+        raise WorkspaceError("Missing SessionStart pin: haltwire did not see this session start. "
+                             f"Go to the project folder and restart {name} in that folder.")
     if not starting and found:
         pin = _load(path)
         if launch and str(launch) != pin["launch"]:
@@ -166,11 +170,45 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
             raise WorkspaceError("Missing SessionStart pin.")
         pin = dict(key=key, agent=agent, session=sid, launch=str(launch),
                    launch_id=_folder_id(launch), generation=uuid.uuid4().hex, **_ids(layout))
+        # Retain the state location for a final output scan even when the
+        # checkout is gone. Only a freeze may use this fallback.
         layout.pin = pin
         _directory(layout.state_dir / "sessions")
         _directory(layout.session_dir)
+        if agent == "claude":
+            pin["base"] = str(layout.base)
+            pin["state_id"] = _folder_id(layout.state_dir)
+            file = layout.state_dir / "canaries.json"
+            if _present(file):
+                from sandbox.connector.exfil_scan import canary_values
+                pin["decoys"] = dict(canary_values(json.loads(_read(file))))
+            # A lost or corrupt pin must not disable the last output scan.
+            # This copy is never accepted as authority to run a tool.
+            write_json(path.with_suffix(".scan"), pin)
         write_json(path, pin)
         return layout
+
+
+def scan_lost_session(payload: dict) -> None:
+    """Recover the original storage from the key home, never from tool cwd."""
+    from sandbox.connector.hook_eval import scan_pinned_output
+
+    home = keyhome.key_home_root()
+    sid = payload.get("session_id")
+    if not home or not isinstance(sid, str):
+        return
+    file = home / "sessions" / (digest(["claude", sid]) + ".json")
+    scan = file.with_suffix(".scan")
+    if not _present(scan) and not _present(file):
+        return
+    pin = _load(scan if _present(scan) else file)
+    root = Path(pin["root"])
+    layout = FolderLayout(root, base=pin.get("base"))
+    if layout.root != root:
+        raise WorkspaceError("Replaced checkout path.")
+    layout.tree_id = pin.get("tree", "")
+    layout.pin = pin
+    scan_pinned_output(payload, layout)
 
 
 def resolve_event(agent: str, payload: dict) -> FolderLayout:
@@ -277,6 +315,8 @@ def validate_pin(layout: FolderLayout, payload: dict | None = None) -> None:
     path = workspace.storage(layout.root) / "sessions" / (pin["key"] + ".json")
     if _load(path) != pin or (payload is not None and payload.get("session_id") != pin["session"]):
         raise WorkspaceError("Session changed or restarted.")
+    if "state_id" in pin and _folder_id(layout.state_dir) != pin["state_id"]:
+        raise WorkspaceError("Pinned state folder changed.")
     if any(pin.get(k) != v for k, v in _ids(layout).items()):
         raise WorkspaceError("Pinned project changed.")
     if not layout.external and not workspace.trusted(layout):
@@ -286,7 +326,7 @@ def validate_pin(layout: FolderLayout, payload: dict | None = None) -> None:
         recheck(layout)
 
 
-def bind_request(layout: FolderLayout, record: dict) -> None:
+def bind_request(layout: FolderLayout, record: dict, *, save: bool = True) -> None:
     if not (layout.pin or layout.tree_id):
         return
     from sandbox.connector.approval import _binding_fingerprint
@@ -302,7 +342,8 @@ def bind_request(layout: FolderLayout, record: dict) -> None:
     if record.get("kind") == "command":
         record["exec_folder"] = _command_folder(layout, record)
         record["fingerprint"] = _binding_fingerprint(record)
-    save_binding(layout, record)
+    if save:
+        save_binding(layout, record)
 
 
 def _binding_path(home: Path, layout: FolderLayout, request_id: str) -> Path:
@@ -383,15 +424,19 @@ def recheck_request(layout: FolderLayout, record: dict) -> list[dict]:
     return fresh.verified_worktrees
 
 
-async def pre_tool_use(agent: str, payload: dict) -> dict:
-    """Explicit opt-in entry point. Leave existing project and machine adapters alone."""
+async def pre_tool_use(agent: str, payload: dict, *, project: bool | None = None) -> dict:
+    """A host call, or an opt-in evaluation without installed hook coordination."""
     from sandbox.connector import hook_eval
+    layout = None
     try:
         if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
             raise WorkspaceError("Expected PreToolUse.")
         if not isinstance(payload.get("tool_input"), dict):
             raise WorkspaceError("Expected tool_input object.")
         layout = resolve_event(agent, payload)
+        if project is not None:
+            from sandbox.connector.machine_hook import HookCall
+            layout.hook_call = HookCall(layout, payload, project)
         if agent == "codex":
             from sandbox.connector.codex_adapter import to_claude
             translated = to_claude(payload)
@@ -399,13 +444,19 @@ async def pre_tool_use(agent: str, payload: dict) -> dict:
         else:
             calls = [payload]
         result = {}
-        for call in calls:
+        for index, call in enumerate(calls):
+            if project is not None:
+                layout.hook_call.part = index
             result = await hook_eval.pre_tool_use(call, layout)
             if result.get("hookSpecificOutput", {}).get("permissionDecision") in ("deny", "ask"):
                 break
-        return result
     except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
-        return hook_eval._pre_output("deny", str(exc))
+        result = hook_eval._pre_output("deny", str(exc).strip() or "Cannot verify hook input.")
+    if project is not None and layout is not None:
+        from sandbox.connector.machine_hook import update_status
+        decision = result.get("hookSpecificOutput", {}).get("permissionDecision")
+        update_status(layout, denied=decision == "deny")
+    return result
 
 
 def _same_group(tree_main: Path, layout: FolderLayout) -> bool:

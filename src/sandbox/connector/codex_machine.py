@@ -1,25 +1,10 @@
-"""One Codex hook for every project on this machine (``haltwire init --codex-machine``).
-
-Codex treats hooks in its system folder as managed: they run in every project and
-need no trust step (codex-rs/hooks/src/engine/discovery.rs, HookSource::System):
-
-    Windows  %ProgramData%\\OpenAI\\Codex\\hooks.json
-    others   /etc/codex/hooks.json
-
-That only protects anything if the agent, which runs as the user, can't change it.
-So installing needs administrator rights, and the hook file, its starter and the
-folders around them are writable by administrators only. Folders that already exist
-with looser rights are refused, never silently taken over.
-
-The hook has no effect in a folder without ``.sandbox/``: the adapter makes no
-decision there. ``onFailure`` is "block", so if haltwire is removed while the hook
-is still installed, Codex stops everything. Remove the hook first.
-"""
+"""System Codex hook settings, legacy starter signature and shared machine locks."""
 from __future__ import annotations
 
 import json
 import os
 import stat
+import tempfile
 import subprocess
 import sys
 from pathlib import Path
@@ -95,6 +80,16 @@ def _program_data() -> Path:
         ctypes.windll.ole32.CoTaskMemFree(out)
 
 
+def program_files() -> Path:
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(32768)
+    # CSIDL_PROGRAM_FILES
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x26, None, 0, buf) or not buf.value:
+        raise MachineInstallError("Windows did not give the Program Files folder")
+    return Path(buf.value)
+
+
 def _system32() -> Path:
     """System32, asked from Windows. This runs as administrator, and a user's own
     program can change SystemRoot in the user's environment to point elsewhere."""
@@ -155,31 +150,103 @@ def _owner_is_admin(path: Path) -> bool:
         kernel.LocalFree(text)
     finally:
         kernel.LocalFree(descriptor)
-    # Administrators, SYSTEM, TrustedInstaller
-    return sid in ("S-1-5-32-544", "S-1-5-18") or sid.startswith("S-1-5-80-956008885-")
+    return sid in TRUSTED
+
+
+# Administrators, SYSTEM, TrustedInstaller
+TRUSTED = ("S-1-5-32-544", "S-1-5-18",
+           "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
 
 
 def _user_can_change(path: Path) -> bool:
-    """Whether the current user could edit, replace, delete or re-permission *path*."""
+    """Check grants to ordinary users even when the installer is elevated."""
     if sys.platform != "win32":
-        mode = path.lstat().st_mode
-        return (path.lstat().st_uid == os.geteuid() != 0
-                or stat.S_ISLNK(mode) or bool(mode & (stat.S_IWGRP | stat.S_IWOTH)))
-    import ctypes
+        return bool(path.lstat().st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    return _writable_acl(path, 0x500D0156)
+
+
+def _writable_acl(path, rights):
+    import ctypes as c
     from ctypes import wintypes
 
-    create = ctypes.windll.kernel32.CreateFileW
-    create.restype = wintypes.HANDLE
-    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    # Ask Windows for each right and close at once; nothing is modified.
-    # FILE_WRITE_DATA/ADD_FILE, FILE_APPEND/ADD_SUBDIR, DELETE_CHILD, DELETE, WRITE_DAC, WRITE_OWNER
-    for right in (0x2, 0x4, 0x40, 0x10000, 0x40000, 0x80000):
-        handle = create(str(path), right, 0x7, None, 3, 0x02200000, None)
-        if handle not in (None, wintypes.HANDLE(-1).value):
-            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+    advapi, kernel = c.windll.advapi32, c.windll.kernel32
+    acl, descriptor = c.c_void_p(), c.c_void_p()
+    if advapi.GetNamedSecurityInfoW(wintypes.LPCWSTR(str(path)), 1, 4, None, None,
+                                    c.byref(acl), None, c.byref(descriptor)):
+        return True
+    try:
+        if not acl.value:
             return True
-    return False
+        count = c.c_ushort.from_address(acl.value + 4).value
+        for index in range(count):
+            ace = c.c_void_p()
+            if not advapi.GetAce(acl, index, c.byref(ace)):
+                return True
+            kind, flags = c.string_at(ace, 2)
+            if flags & 8 or kind == 1:  # inherit-only or deny
+                continue
+            if kind != 0:  # unsupported ACE
+                return True
+            if c.c_uint32.from_address(ace.value + 4).value & rights:
+                text = c.c_wchar_p()
+                if not advapi.ConvertSidToStringSidW(c.c_void_p(ace.value + 8), c.byref(text)):
+                    return True
+                sid = text.value
+                kernel.LocalFree(text)
+                if sid not in TRUSTED:
+                    return True
+        return False
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def link(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def check(path, *, ancestor=False):
+    if link(path):
+        raise MachineInstallError(f"{path} is a link")
+    if not _owner_is_admin(path):
+        raise MachineInstallError(f"{path} belongs to an ordinary user")
+    if _user_can_change(path):
+        # Some system ancestors allow creation of siblings, but never replacement.
+        if not (ancestor and os.name == "nt" and not _writable_acl(path, 0x500D0040)):
+            raise MachineInstallError(f"ordinary users can change {path}")
+
+
+def chain(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise MachineInstallError(f"unsafe path {path}")
+    for parent in reversed(path.parents):
+        check(parent, ancestor=True)
+    check(path)
+
+
+def ensure(folder):
+    if exists(folder):
+        chain(folder)
+        if not folder.is_dir():
+            raise MachineInstallError(f"expected directory {folder}")
+        return
+    for parent in reversed(folder.parents):
+        check(parent, ancestor=True)
+    folder.mkdir()
+    if link(folder):
+        raise MachineInstallError(f"{folder} is a link")
+    _lock(folder)
+    if any(folder.iterdir()):
+        raise MachineInstallError(f"something was put into {folder} while it was being created")
+    check(folder)
 
 
 def _lock(path: Path) -> None:
@@ -215,8 +282,9 @@ def _command() -> tuple[str, str | None]:
 
 def _read_hooks() -> dict[str, Any]:
     path = hooks_file()
-    if not path.exists():
+    if not exists(path):
         return {}
+    chain(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -232,13 +300,24 @@ def _is_ours(group: Any) -> bool:
         isinstance(h, dict) and STARTER_NAME in str(h.get("command", "")) for h in hooks)
 
 
-def _write(path: Path, text: str) -> None:
-    """Replace *path* with a locked file; it is never readable half-written."""
-    tmp = path.with_name(path.name + ".new")
-    tmp.unlink(missing_ok=True)
-    tmp.write_text(text, encoding="utf-8")
-    _lock(tmp)
-    os.replace(tmp, path)
+def _write(path: Path, text: str, *, executable=False) -> None:
+    chain(path.parent)
+    raw = text.encode("utf-8")
+    if exists(path):
+        check(path)
+        if path.read_bytes() == raw:
+            return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".new") as out:
+        tmp = Path(out.name)
+        out.write(raw)
+    try:
+        _lock(tmp)
+        if executable and os.name != "nt":
+            tmp.chmod(0o755)
+        check(tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _require_admin() -> None:
@@ -248,84 +327,93 @@ def _require_admin() -> None:
         raise MachineInstallError(f"this changes Codex for the whole machine. {how} and run it again")
 
 
-def install() -> Path:
-    """Write the machine-wide hook. Administrator only; safe to run again."""
-    _require_admin()
-    data = _read_hooks()  # fail on a broken file before changing anything
-    command, command_windows = _command()
-    for folder in system_folders():
-        if folder.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(folder):
-            raise MachineInstallError(f"{folder} is a link; refusing to use it")
-        if folder.exists():
-            if not _owner_is_admin(folder):
-                raise MachineInstallError(
-                    f"{folder} belongs to an ordinary user, who could undo the lock. Check what is in "
-                    "it, remove it or give it to Administrators, then run this again")
-            _lock(folder)
-        else:
-            folder.mkdir()
-            _lock(folder)
-            # Between mkdir and the lock another program could have put a file here,
-            # which its owner could still change and Codex would read as managed.
-            if any(folder.iterdir()):
-                raise MachineInstallError(
-                    f"something was put into {folder} while it was being created; check it, "
-                    "remove it and run this again")
-    _write(starter_file(), _STARTER % repr(_package_src()))
-    entry: dict[str, Any] = {"type": "command", "command": command,
-                             "timeout": _HOOK_TIMEOUT, "onFailure": "block"}
-    if command_windows:
-        entry["commandWindows"] = command_windows
+EVENTS = ("SessionStart", "PreToolUse")
+
+
+def ours(entry):
+    line = str(entry.get("command", "")).replace("\\", "/")
+    return STARTER_NAME in line or ("/haltwire/runtime/" in line and "/launcher.py" in line)
+
+
+def legacy(data):
+    """An entry of 0.1.8 to 0.1.12: our starter for PreToolUse, and nothing newer."""
+    entries = [item for event in EVENTS for group in data.get("hooks", {}).get(event, [])
+               for item in group["hooks"] if ours(item)]
+    return bool(entries) and all(STARTER_NAME in str(item.get("command", "")) for item in entries)
+
+
+def edit(data, entry=None):
     hooks = data.setdefault("hooks", {})
-    groups = hooks.get("PreToolUse")
-    groups = groups if isinstance(groups, list) else []
-    hooks["PreToolUse"] = [g for g in groups if not _is_ours(g)] + [{"hooks": [entry]}]
+    found = False
+    for event in EVENTS:
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise HooksJsonParseError(f"invalid {event}")
+        kept = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise HooksJsonParseError(f"invalid {event} group")
+            if not all(isinstance(item, dict) for item in group["hooks"]):
+                raise HooksJsonParseError(f"invalid {event} handler")
+            remaining = [item for item in group["hooks"] if not ours(item)]
+            if len(remaining) == len(group["hooks"]):
+                kept.append(group)
+            else:
+                found = True
+                if remaining:
+                    kept.append(dict(group, hooks=remaining))
+        if entry:
+            kept.append({"hooks": [entry]})
+        if kept:
+            hooks[event] = kept
+        elif groups:
+            del hooks[event]
+    if not hooks:
+        data.pop("hooks")
+    return found
+
+
+def preflight():
+    for path in [*system_folders(), hooks_file(), starter_file()]:
+        if exists(path):
+            chain(path)
+    edit(_read_hooks())
+
+
+def install(entry=None) -> Path:
+    _require_admin()
+    preflight()
+    if entry is None:
+        from sandbox.connector.machine_install import install_agent
+        return install_agent("codex", False, print)
+    for folder in system_folders():
+        ensure(folder)
+    data = _read_hooks()
+    edit(data, entry)
     _write(hooks_file(), json.dumps(data, indent=2))
     return hooks_file()
 
 
 def remove() -> bool:
-    """Take our entry out again. True if there was one."""
     _require_admin()
+    preflight()
     data = _read_hooks()
-    hooks = data.get("hooks", {})
-    groups = hooks.get("PreToolUse")
-    kept = [g for g in groups if not _is_ours(g)] if isinstance(groups, list) else []
-    found = isinstance(groups, list) and len(kept) != len(groups)
+    found = edit(data)
     if found:
-        if kept:
-            hooks["PreToolUse"] = kept
-        else:
-            hooks.pop("PreToolUse")
-        if not hooks:
-            data.pop("hooks")
-        # The entry goes first: a hook whose starter is missing blocks all of Codex.
         if data:
             _write(hooks_file(), json.dumps(data, indent=2))
         else:
             hooks_file().unlink()
-    starter_file().unlink(missing_ok=True)
+    if exists(starter_file()) and starter_file().read_text("utf-8").startswith(_STARTER.splitlines()[0]):
+        starter_file().unlink()
     for folder in reversed(system_folders()):
         try:
-            folder.rmdir()  # only if empty
+            folder.rmdir()
         except OSError:
             break
     return found
 
 
 def state() -> str:
-    """"locked", "unlocked" (installed, but this user could change it) or "absent"."""
-    try:
-        groups = _read_hooks().get("hooks", {}).get("PreToolUse")
-        if not isinstance(groups, list) or not any(_is_ours(g) for g in groups):
-            return "absent"
-        paths = [*system_folders(), hooks_file(), starter_file()]
-        if all(p.exists() and _owner_is_admin(p) and not _user_can_change(p) for p in paths):
-            return "locked"
-        return "unlocked"
-    except (OSError, ValueError, MachineInstallError):
-        return "absent"
-
-
-__all__ = ["HooksJsonParseError", "MachineInstallError", "UnsupportedPathError",
-           "install", "is_admin", "remove", "state"]
+    from sandbox.connector.machine_state import codex
+    return codex()

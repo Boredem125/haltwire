@@ -342,10 +342,15 @@ Run `haltwire doctor [folder]` even before setup. It looks for Claude Code, Code
 Gemini, Antigravity and OpenCode on PATH outside the project. The default check
 reads local settings and tests haltwire's hook with one allowed and one blocked
 read in a disposable folder. It checks Claude's version but sends no prompts.
-“Protected” offline means the wiring and hook passed. For a Codex project hook,
-offline status stays unknown even after a successful probe. Trust the project
+“Covered” offline means the wiring and hook passed. For a Codex project hook,
+the status stays unknown even after a successful probe. Trust the project
 in Codex, then review and trust the exact hook in `/hooks`. Only a verified,
-locked machine hook can pass the offline Codex check.
+locked machine hook can pass the Codex check.
+
+Each agent gets one line, the same that `init` and `status` print. Below it are
+only the things that are not covered or not known, such as the desktop app or
+unattended runs. haltwire never counts unknown as covered. The full list, and what
+each name in `--json` means, is in [docs/COVERAGE.md](docs/COVERAGE.md).
 
 `haltwire doctor --live` also asks configured agents to read two harmless files
 in a fresh temporary project. This uses your account and quota. The check

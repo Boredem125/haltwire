@@ -1,0 +1,2 @@
+# A shell script with CRLF does not start.
+*.sh text eol=lf

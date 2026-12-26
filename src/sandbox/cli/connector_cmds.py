@@ -323,6 +323,10 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
 @click.option("--mcp/--no-mcp", default=True, help="Write .mcp.json for the MCP channel.")
 @click.option("--codex", is_flag=True, help="Print a Codex ~/.codex/config.toml snippet.")
 @click.option("--codex-hooks", is_flag=True, help="Write .codex/hooks.json so haltwire checks Codex's own tools.")
+@click.option("--global", "global_mode", is_flag=True, help="Manage hooks for the whole machine.")
+@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit --global to one agent.")
+@click.option("--from-source", is_flag=True, help="Allow unverified haltwire source files.")
+@click.option("--claude-version", help="Claude X.Y.Z if installed metadata is unavailable.")
 @click.option("--codex-machine", is_flag=True,
               help="Check Codex in every haltwire project on this machine, without trust steps. "
                    "Needs administrator rights; does not set up a folder.")
@@ -336,15 +340,21 @@ def semantic_clear_taint_cmd(path: str, reviewer: str, reason: str) -> None:
 @click.option("--versioning/--no-versioning", default=True,
               help="Record the policy as the first approved version (change control and drift detection).")
 @click.option("--no-canaries", is_flag=True, help="Skip planting canary tripwire files.")
-def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, preset: str | None, replace_policy: bool, auto_allow: bool, versioning: bool, no_canaries: bool) -> None:
+def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool, codex_machine: bool, agy: bool, gemini: bool, preset: str | None, replace_policy: bool, auto_allow: bool, versioning: bool, no_canaries: bool,
+        global_mode: bool, only: str | None, from_source: bool, claude_version: str | None) -> None:
     """Initialize the sandbox connector in a folder."""
     import shutil as _shutil
     from pathlib import Path as _Path
 
-    if codex_machine:
-        # Only this: setting up a folder as administrator would leave files the user can't change.
-        _codex_machine(install=True)
+    if codex_machine or global_mode:
+        from sandbox.connector.machine_install import run
+
+        if codex_machine and only == "claude":
+            raise click.UsageError("--codex-machine conflicts with --only claude")
+        run(True, "codex" if codex_machine else only, from_source, claude_version)
         return
+    if only or from_source or claude_version:
+        raise click.UsageError("machine options require --global")
 
     from sandbox.connector import presets
     from sandbox.connector.install import InstallLayoutError, init_folder
@@ -552,6 +562,9 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
     if result["mcp_json"]:
         click.echo(f"  mcp:      {result['mcp_json']}")
     import sys as _sys
+    from sandbox.connector import coverage as _coverage
+    from sandbox.connector.machine_install import program as _program
+
     if result.get("agy_hooks"):
         click.echo(f"  agy:      {result['agy_hooks']}")
         if " " in _sys.executable:
@@ -564,11 +577,7 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
                        "reinstall uv tools to a path without spaces.", err=True)
     if result.get("codex_hooks"):
         click.echo(f"  codex:    {result['codex_hooks']}")
-        from sandbox.connector.codex_machine import state as _machine_state
-
-        if _machine_state() == "locked":
-            click.echo("  The machine-wide Codex hook already covers this folder; this one steps back.")
-        else:
+        if _coverage.agent("codex", result["root"])["status"] != "covered":
             click.echo("\nCodex does NOT use these checks until you do both, once, in this folder:\n"
                        "  1. Start `codex` and trust the project when it asks.\n"
                        "  2. Type /hooks in Codex and trust the haltwire hook.\n"
@@ -581,13 +590,11 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
         _cli_name = "haltwire"
     click.echo(f"\nRun `{_cli_name} watch` in another terminal to approve escalations.")
 
-    from sandbox.connector.codex_machine import state as _codex_state
-
-    if _codex_state() == "locked":
-        click.echo("\nCodex: covered by the machine-wide hook.")
-    elif not codex_hooks and _shutil.which("codex"):
-        click.echo(f"\nCodex detected, and not checked yet. Run `{_cli_name} init --codex-machine` once as "
-                   f"administrator, or `{_cli_name} init --codex-hooks` for this folder only.")
+    click.echo("")
+    for _agent in ("claude", "codex"):
+        _found = _coverage.agent(_agent, result["root"])
+        if _found["status"] != "not covered" or _program(_agent):
+            click.echo(_found["sentence"])
 
     # Auto-detect hint for Antigravity/Gemini
     if not agy:
@@ -605,6 +612,7 @@ def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
     import json
     from pathlib import Path
 
+    from sandbox.connector.coverage import lines
     from sandbox.connector.doctor import report
 
     if live:
@@ -616,7 +624,13 @@ def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
     else:
         click.echo(result["note"])
         for agent, row in result["agents"].items():
-            click.echo(f"{agent}: {row['status']} — {row['reason']}. {row['next']}")
+            part = result["coverage"]["agents"][agent.lower()]
+            if part["installed"]:
+                click.echo("\n".join(lines(part)))
+            else:
+                click.echo(f"{agent}: {row['status']} — {row['reason']}. {row['next']}")
+        if (badge := result["badge"])["state"] != "off":
+            click.echo(f"Status line badge: {badge['state']}" + (f" ({badge['reason']})" if badge["reason"] else ""))
         for warning in result["warnings"]:
             click.echo(f"WARNING: {warning}")
         click.echo("Result: " + result["summary"])
@@ -648,6 +662,8 @@ def status_cmd(path: str, as_json: bool) -> None:
     layout = _user_layout(path)
     if layout is None:
         click.echo("No .sandbox/ found here or above. Run `sandbox init` first.")
+        if not as_json:
+            _show_coverage(path)
         raise SystemExit(1)
 
     git_problem = getattr(layout, "git_problem", "")
@@ -821,7 +837,7 @@ def status_cmd(path: str, as_json: bool) -> None:
     click.echo(f"Runners:  {_describe_runners(layout)}")
     click.echo(f"Managed:  {'yes' if managed else 'no'}")
     click.echo(f"Locked:   {'yes' if locked else 'no'}")
-    click.echo(f"Codex:    {_codex_status(layout)}")
+    _show_coverage(path)
     if _freeze_unknown_normal:
         click.echo("Freeze state: unknown (cannot verify group freeze; all tools denied)")
     if quarantined:
@@ -1756,56 +1772,36 @@ def explain_cmd(request_id: str, path: str, as_json: bool) -> None:
         click.echo(f"Signature: {rec['signature'][:32]}... (Ed25519, verifiable)")
 
 
-def _codex_machine(*, install: bool) -> None:
-    """Install or remove the machine-wide Codex hook, and say what it means."""
-    from sandbox.connector import codex_machine as cm
+def _show_coverage(folder) -> None:
+    """The same sentences as init and doctor print. Reads files only."""
+    from sandbox.connector import coverage
 
-    try:
-        if install:
-            path = cm.install()
-            click.echo(f"Codex hook installed for the whole machine: {path}")
-            click.echo("Only administrators can change it, and Codex asks for no trust step.")
-            click.echo("It checks folders where you ran `haltwire init` and leaves others alone.")
-            click.echo("Before you remove haltwire itself, run `haltwire uninstall --codex-machine`: "
-                       "Codex stops every tool call when the hook can't start.")
-        elif cm.remove():
-            click.echo("Machine-wide Codex hook removed. Codex is no longer checked, except in "
-                       "folders with their own trusted hook.")
-        else:
-            click.echo("There was no machine-wide Codex hook.")
-    except (cm.MachineInstallError, ValueError, OSError) as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-def _codex_status(layout) -> str:
-    from sandbox.connector.codex_machine import state
-
-    machine = state()
-    if machine == "locked":
-        return "checked (machine-wide hook)"
-    if machine == "unlocked":
-        return ("NOT SAFE: the machine-wide hook can be changed without administrator rights; run "
-                "`haltwire init --codex-machine` again as administrator")
-    hooks = layout.root / ".codex" / "hooks.json"
-    try:
-        if "codex_pretooluse.py" in hooks.read_text(encoding="utf-8"):
-            return "project hook written; works only after you trust it in Codex (/hooks)"
-    except (OSError, ValueError):
-        pass
-    return "not checked"
+    found = [coverage.agent(name, folder) for name in ("claude", "codex")]
+    for one in found:
+        click.echo(one["sentence"])
+    click.echo(coverage.summary(found))
 
 
 @click.command("uninstall")
 @click.argument("path", default=".")
 @click.option("--keep-data", is_flag=True, help="Leave .sandbox/ data in place (only remove hooks).")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
+@click.option("--global", "global_mode", is_flag=True, help="Manage hooks for the whole machine.")
+@click.option("--only", type=click.Choice(["claude", "codex"]), help="Limit --global to one agent.")
 @click.option("--codex-machine", is_flag=True,
               help="Remove only the machine-wide Codex hook. Needs administrator rights.")
-def uninstall_cmd(path: str, keep_data: bool, yes: bool, codex_machine: bool) -> None:
+def uninstall_cmd(path: str, keep_data: bool, yes: bool, codex_machine: bool,
+        global_mode: bool, only: str | None) -> None:
     """Remove the connector from a folder (hooks + optionally data)."""
-    if codex_machine:
-        _codex_machine(install=False)
+    if codex_machine or global_mode:
+        from sandbox.connector.machine_install import run
+
+        if codex_machine and only == "claude":
+            raise click.UsageError("--codex-machine conflicts with --only claude")
+        run(False, "codex" if codex_machine else only)
         return
+    if only:
+        raise click.UsageError("machine options require --global")
     from sandbox.connector.install import uninstall_folder
 
     if not keep_data and not yes:

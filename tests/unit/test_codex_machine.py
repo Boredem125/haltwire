@@ -13,13 +13,14 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from .s3_fixture import machine_tree
 from sandbox.cli.main import cli
 from sandbox.connector import codex_adapter as ca
 from sandbox.connector import codex_machine as cm
 
 
 @pytest.fixture
-def machine(tmp_path, monkeypatch):
+def machine(tmp_path, monkeypatch, machine_tree):
     """A fake system folder, an administrator, and a lock that only records."""
     folders = [tmp_path / "sys" / "OpenAI", tmp_path / "sys" / "OpenAI" / "Codex"]
     folders[0].parent.mkdir()
@@ -30,6 +31,16 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(cm, "_owner_is_admin", lambda p: True)
     monkeypatch.setattr(cm, "_user_can_change", lambda p: False)
     return folders[1], locked
+
+
+def _write_old_entry():
+    """What 0.1.8 to 0.1.12 installed. It stays in use until an administrator runs init again."""
+    cm.hooks_file().parent.mkdir(parents=True)
+    cm.starter_file().write_text(cm._STARTER % repr(cm._package_src()), encoding="utf-8")
+    line = f'"{sys.executable}" -I "{cm.starter_file()}"'
+    entry = {"type": "command", "command": line, "timeout": 120, "onFailure": "block",
+             "commandWindows": line}
+    cm.hooks_file().write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [entry]}]}}), encoding="utf-8")
 
 
 def _groups():
@@ -50,10 +61,11 @@ def test_install_locks_every_folder_and_file_and_is_idempotent(machine):
     cm.install()
     assert len(_groups()) == 1
     entry = _groups()[0]["hooks"][0]
-    assert entry["onFailure"] == "block" and cm.STARTER_NAME in entry["command"]
+    assert entry["onFailure"] == "block" and "launcher.py" in entry["command"]
+    assert cm._read_hooks()["hooks"]["SessionStart"] == _groups()
     assert {folder.parent, folder} <= set(locked)
     # Files are locked before they get their final name, so there is no open moment.
-    assert {p.name for p in locked} >= {"hooks.json.new", cm.STARTER_NAME + ".new"}
+    assert any(p.parent == folder and p.suffix == ".new" for p in locked)
     assert not list(folder.glob("*.new"))
     assert cm.state() == "locked"
 
@@ -169,9 +181,29 @@ def test_project_hook_steps_back_only_for_a_locked_machine_hook(
         tmp_path, monkeypatch, capsys, state, project_decides):
     """An agent can write a fake hook into an unlocked folder; it must not silence the project hook."""
     monkeypatch.delenv("HALTWIRE_CODEX_PROJECT_HOOK")
-    monkeypatch.setattr(cm, "state", lambda: state)
+    monkeypatch.setattr("sandbox.connector.machine_state.codex", lambda: state)
+    monkeypatch.setattr("sandbox.connector.machine_state.codex_sessions", lambda: False)
     out = _main(monkeypatch, capsys, [], _blocked_patch(tmp_path))
     assert (out["hookSpecificOutput"].get("permissionDecision") == "deny") is project_decides
+
+
+@pytest.mark.parametrize("always", [True, False])
+def test_legacy_entry(machine, tmp_path, monkeypatch, capsys, always):
+    from sandbox.connector import machine_state
+
+    _write_old_entry()
+    assert (machine_state.codex(), machine_state.codex_sessions()) == ("locked", False)
+    if not always:
+        monkeypatch.delenv("HALTWIRE_CODEX_PROJECT_HOOK")
+    project = tmp_path / "project"
+    project.mkdir()
+    blocked = _blocked_patch(project)
+    echo = dict(blocked, tool_name="Bash", tool_input={"command": "echo ok"})
+    for argv in ([], ["--machine"]):
+        out = _main(monkeypatch, capsys, argv, echo)
+        assert out == {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
+        hso = _main(monkeypatch, capsys, argv, blocked)["hookSpecificOutput"]
+        assert (hso.get("permissionDecision") == "deny") == (always or bool(argv))
 
 
 def test_machine_hook_always_decides(tmp_path, monkeypatch, capsys):
@@ -181,12 +213,17 @@ def test_machine_hook_always_decides(tmp_path, monkeypatch, capsys):
 
 
 def test_the_starter_runs_for_real_and_denies_when_haltwire_is_gone(machine, tmp_path):
-    cm.install()
+    _write_old_entry()
     project = tmp_path / "project"
     project.mkdir()
 
     def run(payload):
-        done = subprocess.run([sys.executable, "-I", str(cm.starter_file())], input=json.dumps(payload),
+        # The sandbox test interpreter has no site packages of its own.
+        import pydantic
+        deps = str(Path(pydantic.__file__).parents[1])
+        script = "import runpy,sys; sys.path.append(sys.argv[1]); runpy.run_path(sys.argv[2])"
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", script, deps,
+                               str(cm.starter_file())], input=json.dumps(payload),
                               capture_output=True, text=True, timeout=25)
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)["hookSpecificOutput"]

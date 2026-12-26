@@ -50,6 +50,32 @@ class EscalationQueue:
         os.replace(tmp, dest)  # atomic on the same volume
 
     def submit(self, record: dict[str, Any]) -> str:
+        call = getattr(self._layout, "hook_call", None)
+        if not call or not call.request_id:
+            return self._submit(record)
+
+        from sandbox.connector import sessions, workspace
+
+        # A persistent binding is also the publication receipt. Looking just
+        # in pending/ races claim, dual release, completion and cleanup.
+        layout = self._layout
+        record["request_id"] = call.request_id
+        path = sessions._binding_path(workspace.storage(layout.root), layout, call.request_id)
+        workspace._directory(path.parent)
+        with workspace.exclusive(path.with_suffix(".lock")):
+            if workspace._present(path):
+                from sandbox.connector.policy_versions import current_version
+                record["policy_version"] = current_version(layout)
+                sessions.bind_request(layout, record, save=False)
+                expected = json.loads(workspace._read(path))["digest"]
+                if expected != sessions._request_digest(record):
+                    raise workspace.WorkspaceError("Approval binding changed. Start a fresh call.")
+                return call.request_id
+            if self.status(call.request_id) != "unknown":
+                raise workspace.WorkspaceError("Existing request has no binding.")
+            return self._submit(record)
+
+    def _submit(self, record: dict[str, Any]) -> str:
         """Enqueue a request. Returns its request_id (minted if absent)."""
         request_id = _require_id(record.get("request_id") or uuid.uuid4().hex[:16])
         record["request_id"] = request_id
@@ -279,9 +305,8 @@ class EscalationQueue:
             return None
         deadline = time.monotonic() + timeout
         done_path = self._layout.done_dir / f"{request_id}.json"
-        while time.monotonic() < deadline:
+        while True:
             rec = self._read(done_path)
-            if rec is not None:
+            if rec is not None or time.monotonic() >= deadline:
                 return rec
             await asyncio.sleep(poll_interval)
-        return None

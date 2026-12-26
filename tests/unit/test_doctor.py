@@ -244,7 +244,7 @@ class DoctorTests(unittest.TestCase):
         put(self.settings, data)
         result = CliRunner().invoke(doctor_cmd, [str(self.root)])
         self.assertNotIn(bad, self.ran)
-        self.assertIn("not protected", result.output)
+        self.assertIn("Claude: not covered", result.output)
         self.assertEqual(result.exit_code, 1)
 
     def test_codex_machine_and_project_settings(self):

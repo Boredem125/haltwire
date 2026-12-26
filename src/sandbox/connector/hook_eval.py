@@ -81,16 +81,7 @@ def _snapshot_write_targets(
     )
     snapshot = recorder.snapshot_file(target_path, reason="pre-edit snapshot")
     if snapshot:
-        # The store belongs to the session. The file may belong to another checkout.
-        if _snap_root == layout.root and layout.tree_id:
-            snapshot["worktree_root"] = str(layout.root)
-            snapshot["worktree_tree"] = layout.tree_id
-        elif _snap_root != layout.root:
-            snapshot["worktree_root"] = str(_snap_root)
-            for _vw in layout.verified_worktrees:
-                if Path(_vw["root"]).resolve() == _snap_root.resolve():
-                    snapshot["worktree_tree"] = _vw.get("tree", "")
-                    break
+        _tag_checkout(layout, _snap_root, snapshot)
         snapshots.append(snapshot)
         # Log to timeline
         _log_snapshot(layout, snapshot)
@@ -102,6 +93,14 @@ def _snapshot_write_targets(
                 raise OSError("cannot record skipped backup")
 
     return snapshots
+
+
+def _tag_checkout(layout, root, record):
+    if root != layout.root or layout.tree_id:
+        record["worktree_root"] = str(root)
+        record["worktree_tree"] = layout.tree_id if root == layout.root else next(
+            wt.get("tree", "") for wt in layout.verified_worktrees if Path(wt["root"]) == root
+        )
 
 
 def _log_snapshot(layout: FolderLayout, snapshot: dict[str, Any]) -> None:
@@ -263,11 +262,15 @@ def payload_cwd(raw: str) -> str | None:
 async def pre_tool_use_raw(raw: str, layout: FolderLayout) -> dict[str, Any]:
     """PreToolUse from raw stdin — the entry point for both stub paths.
 
-    Empty stdin is evaluated as ``{}`` (unchanged). Anything else must be a
-    JSON object with a non-empty ``tool_name``, or the call is denied with
-    reason_code BAD_INPUT.
+    Empty stdin is evaluated as ``{}`` (unchanged), or denied when a locked machine
+    hook judges the same call. Anything else must be a JSON object with a non-empty
+    ``tool_name``, or the call is denied with reason_code BAD_INPUT.
     """
+    from sandbox.connector import machine_state
+    shared = machine_state.claude() == "locked"
     if not raw.strip():
+        if shared:
+            return _bad_input(layout, "empty input")
         return await pre_tool_use({}, layout)
     try:
         payload = json.loads(raw)
@@ -275,7 +278,15 @@ async def pre_tool_use_raw(raw: str, layout: FolderLayout) -> dict[str, Any]:
         return _bad_input(layout, f"invalid JSON ({exc.msg})")
     if payload == {}:
         return _bad_input(layout, "missing tool_name")
+    if shared and _input_problem(payload) is None:
+        from sandbox.connector.machine_hook import pre
+        return await pre("claude", payload, project=True)
     return await pre_tool_use(payload, layout)
+
+
+def _once(layout, effect, run):
+    call = getattr(layout, "hook_call", None)
+    return call.once(layout, effect, run) if call else run()
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +609,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # M3: Pre-snapshot write targets before deciding (to preserve originals).
     if tool_name in _WRITE_TOOLS:
         try:
-            _snapshot_write_targets(payload, layout)
+            _once(layout, "backup", lambda: bool(_snapshot_write_targets(payload, layout)))
         except OSError:
             return _pre_output("deny", "AUDIT_UNAVAILABLE: cannot record backup status")
 
@@ -708,7 +719,9 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         try:
             from sandbox.connector import limits as _limits
 
-            limit_hit = _limits.check(layout, policy.limits, tool_name)
+            if policy.limits.enabled:
+                limit_hit = _once(layout, "rate", lambda: _limits.check(
+                    layout, policy.limits, tool_name))
         except Exception:  # noqa: BLE001 — the limiter never breaks the hook
             limit_hit = None
         if limit_hit is not None:
@@ -1114,10 +1127,20 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
 
     # A test or build tool a human already agreed to in this agent session (0.1.9).
     session_keys = _session_keys(layout, policy, result, money_floor_hit, _canary_tainted)
+    call = getattr(layout, "hook_call", None)
+
+    # The broker may itself have created a memory before the second hook ran.
+    def already_submitted():
+        if not call or not call.request_id:
+            return False
+        from sandbox.connector import sessions, workspace
+        return workspace._present(sessions._binding_path(
+            workspace.storage(layout.root), layout, call.request_id))
+
     if session_keys:
         memory = DecisionMemory(layout.remembered, identity.session_id)
         agreed = {e["value"] for e in memory.entries() if e.get("scope") == "tool"}
-        if agreed.issuperset(session_keys):
+        if agreed.issuperset(session_keys) and not already_submitted():
             # Agent-written code runs, so the record comes first and a failed write holds.
             if _audit_strict(layout, session_id, {
                 "event": "session_tool_allowed", "tool": tool_name, "trigger": result.trigger,
@@ -1142,7 +1165,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
             target_path=result.target_path,
             host=result.host,
         )
-        if remembered is not None:
+        if remembered is not None and not already_submitted():
             _audit(layout, session_id, {
                 "event": "auto_allowed_remembered",
                 "tool": tool_name, "trigger": result.trigger,
@@ -1434,9 +1457,15 @@ def _govern_tool_call(
     if layout.pin or layout.tree_id:
         from sandbox.connector.sessions import digest, scope
         fp = digest([scope(layout), fp])
-    grant = tool_grants.find_grant(layout, fp)
+    call = getattr(layout, "hook_call", None)
+    if call:
+        grant, request_id = call.grant(layout, fp, result.requires_dual)
+    else:
+        grant = tool_grants.find_grant(layout, fp)
+        request_id = None if grant else tool_grants.pending_for(layout, fp)
+        if grant:
+            tool_grants.consume(layout, grant["request_id"])
     if grant is not None:
-        tool_grants.consume(layout, grant["request_id"])
         _audit(layout, session_id, {
             "event": "tool_call_grant_used", "request_id": grant["request_id"], "tool": tool_name,
             "fingerprint": fp, "reviewer_id": grant.get("reviewer_id"), "identity": ident_dict,
@@ -1452,7 +1481,6 @@ def _govern_tool_call(
     else:
         trigger, reason_code = result.trigger or "network", result.reason_code or "NETWORK"
         why = result.reason or f"{tool_name} requires approval"
-    request_id = tool_grants.pending_for(layout, fp)
     if request_id is None:
         request_id = EscalationQueue(layout).submit({
             "root": str(layout.root),
@@ -1535,6 +1563,10 @@ def _approver_reason(tool_input: dict[str, Any], result: Any) -> str:
 
 
 def _audit_strict(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> bool:
+    return _once(layout, ["strict", record], lambda: _append_strict(layout, session_id, record))
+
+
+def _append_strict(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> bool:
     """Append *record* to the chain; True only if it was written. No swallowing."""
     try:
         from sandbox.connector import scrub
@@ -1574,6 +1606,13 @@ def audit_cwd_refusal(layout: FolderLayout, tool: str, command: str, cwd: str,
 
 
 def _audit(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> None:
+    try:
+        _once(layout, ["audit", record], lambda: _append_audit(layout, session_id, record))
+    except (OSError, ValueError, RuntimeError, TypeError):
+        _append_audit(layout, session_id, record)
+
+
+def _append_audit(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> None:
     """Best-effort audit append; never blocks the hook decision.
 
     Stamps the time and policy version, scrubs secrets from the text fields
@@ -1641,7 +1680,8 @@ async def _escalate_shell(
     # R1c: the hook mints the request id, stamps bundle_sequence and the
     # binding fingerprint so the remote approval path can recompute and compare (C4).
     import secrets as _secrets
-    _hook_request_id = _secrets.token_hex(8)
+    call = getattr(layout, "hook_call", None)
+    _hook_request_id = call.request_id if call and call.request_id else _secrets.token_hex(8)
 
     # Read bundle_sequence from verified state (if available)
     _hook_bundle_seq = 0
@@ -1779,6 +1819,8 @@ async def _escalate_shell(
             return _pre_output("deny", f"{result.reason_code}: approval required. The broker cannot run "
                                "outside the project (INVALID_CWD). Return to the project and retry.")
 
+    if call:
+        call.check_broker(layout)
     request_id = queue.submit(record)
     # In the chain (and alerted, if critical) as soon as it is raised, not
     # only once a human has decided.
@@ -1839,6 +1881,8 @@ async def _escalate_shell(
                         })
             except Exception:  # noqa: BLE001
                 pass
+        if call:
+            call.ran = True
         return _pre_output("deny", _format_approved(done))
     if state in ("denied",):
         return _pre_output("deny", _format_denied(done))
@@ -1915,14 +1959,15 @@ def _read_marker(layout: FolderLayout, tool_use_id: str) -> dict[str, Any] | Non
         return None
 
 
-def _remove_marker(layout: FolderLayout, tool_use_id: str) -> None:
+def _remove_marker(layout: FolderLayout, tool_use_id: str) -> bool:
     safe = _safe_marker_id(tool_use_id)
     if safe is None:
-        return
+        return False
     try:
-        (_marker_dir(layout) / f"{safe}.json").unlink(missing_ok=True)
+        (_marker_dir(layout) / f"{safe}.json").unlink()
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _try_native_prompt(
@@ -1994,8 +2039,19 @@ def _try_native_prompt(
         "target": result.target_path, "host": result.host, "risk": result.risk, "identity": ident,
     }):
         return None
-    _write_marker(layout, tool_use_id, str(payload.get("prompt_id") or ""), session_id,
-                  str(payload.get("session_id") or ""), session_keys)
+
+    def show():
+        call = getattr(layout, "hook_call", None)
+        marker = call.request_id if call else tool_use_id
+        _write_marker(layout, marker, str(payload.get("prompt_id") or ""), session_id,
+                      str(payload.get("session_id") or ""), session_keys)
+        _notify_prompt(layout, result, tool_name, ident)
+
+    _once(layout, "native", show)
+    return _pre_output("ask", reason)
+
+
+def _notify_prompt(layout, result, tool_name, ident):
     try:
         from sandbox.connector.notify import notify_wait
 
@@ -2005,7 +2061,6 @@ def _try_native_prompt(
         }, where="agent")
     except Exception:  # noqa: BLE001 - a pop-up never affects the decision
         pass
-    return _pre_output("ask", reason)
 
 
 def _recommended_action(reason_code: str) -> str:
@@ -2114,6 +2169,58 @@ def session_start_context(layout: FolderLayout, session_id: str | None = None) -
 # PostToolUse (M3) — finalize file changes
 # ---------------------------------------------------------------------------
 
+def scan_pinned_output(payload, layout):
+    """Freeze on any decoy when the pin or checkout can't be verified any more.
+
+    Needs the original state, not a live checkout or a valid cwd."""
+    from sandbox.connector import exfil_scan, sessions, workspace, worktrees
+
+    pin = layout.pin
+    canaries = pin.get("decoys", {})
+    available = False
+    try:
+        workspace._plain(layout.base, directory=True)
+        state_id = sessions._folder_id(layout.state_dir)
+        available = state_id == pin.get("state_id", state_id)
+        file = layout.state_dir / "canaries.json"
+        if available and workspace._present(file):
+            canaries = {**canaries, **json.loads(workspace._read(file))}
+    except (OSError, ValueError, RuntimeError, TypeError):
+        pass
+    if not canaries:
+        return
+    hit = exfil_scan.scan_text(_output_text(payload), canaries)
+    if hit:
+        incident = {"reason": "tripwire_stop", "trip_kind": "canary_exfil_output",
+                    "canary_name": hit["canary_name"]}
+        if available:
+            worktrees.freeze(layout, incident)
+        else:
+            # Never recreate a vanished checkout or write to its replacement.
+            group = worktrees.family(layout)
+            if not group:
+                raise workspace.WorkspaceError("Decoy hit, original freeze storage unavailable.")
+            import uuid
+            incident["generation"] = uuid.uuid4().hex
+            worktrees.write_json(group / "quarantine.json", incident)
+            worktrees.write_json(group / "freeze-generation", {"id": incident["generation"]})
+
+
+def _output_text(payload):
+    """Every string of a tool's answer, uncut. Not json.dumps: it would glue the "n" of an
+    escaped newline to the next line, and base64 there would no longer decode."""
+    parts, todo = [], [payload.get("tool_response"), payload.get("error")]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            todo += [*item, *item.values()]
+        elif isinstance(item, list):
+            todo += item
+        elif item is not None:
+            parts.append(str(item))
+    return "\n".join(parts)
+
+
 async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[str, Any]:
     """Finalize file changes after a tool call (detect and log modifications).
 
@@ -2125,13 +2232,24 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
 
-    if layout.external:
-        from sandbox.connector.workspace import validate_external
-        validate_external(layout)
-    layout.ensure_private_ignores()
+    if not layout.pin:
+        from sandbox.connector import machine_state
+        if machine_state.claude() == "locked":
+            from sandbox.connector.machine_hook import post
+            return await post(payload, project=True)
+    try:
+        if layout.external:
+            from sandbox.connector.workspace import validate_external
+            validate_external(layout)
+        if layout.pin:
+            from sandbox.connector.sessions import validate_pin
+            validate_pin(layout, payload)
+        layout.ensure_private_ignores()
+    except Exception:
+        if layout.pin:
+            scan_pinned_output(payload, layout)
+        raise
     if layout.pin:
-        from sandbox.connector.sessions import validate_pin
-        validate_pin(layout, payload)
         payload = {**payload, "session_id": layout.consent}
     # A failed call sends its output as `error`. Give it the shape of a normal
     # response, so the same canary scan and change detection cover it.
@@ -2141,28 +2259,39 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
 
     # Native prompt outcome: the call ran, so the human said yes.
     _np_id = payload.get("tool_use_id", "")
-    _np_marker = _read_marker(layout, _np_id)
-    if _np_marker is not None:
+    call = getattr(layout, "hook_call", None)
+    marker = call.request_id if call else _np_id
+    _np_marker = _read_marker(layout, marker)
+    if _np_marker is not None and _remove_marker(layout, marker):
         _audit(layout, str(_np_marker.get("session_id") or ""), {
             "event": "native_prompt_ran", "tool": tool_name, "tool_use_id": _np_id,
             "approved_in": "agent window", "signed": False, "failed": failed,
             "command": str(tool_input.get("command") or ""),
             "target": str(tool_input.get("file_path") or tool_input.get("url") or ""),
         })
-        _remove_marker(layout, _np_id)
         # The question said so: this yes covers the same tool for the session. The keys
         # were fixed when it was asked; nothing from this payload is used.
-        _agree_for_session(layout, str(_np_marker.get("agent_session") or ""),
-                           [str(k) for k in _np_marker.get("session_keys") or []])
+        try:
+            _agree_for_session(layout, str(_np_marker.get("agent_session") or ""),
+                               [str(k) for k in _np_marker.get("session_keys") or []])
+        except OSError:
+            pass  # asked again next time; the decoy scan below must still run
 
     # Canary-in-output detection.  Scan stdout, stderr, and file content.
     # If the tool call itself targeted a planted decoy, FREEZE.
     # Otherwise, set canary taint so later network/shell escalates.  No freeze.
     _SCAN_CAP_POST = 256 * 1024
     _canary_file_post = layout.state_dir / "canaries.json"
-    if _canary_file_post.is_file():
+    _pin_decoys = (layout.pin or {}).get("decoys", {})
+    if _pin_decoys or _canary_file_post.is_file():
         try:
-            _canaries_post = json.loads(_canary_file_post.read_text(encoding="utf-8"))
+            try:
+                _canaries_post = dict(json.loads(_canary_file_post.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError):
+                if not _pin_decoys:
+                    raise
+                _canaries_post = {}
+            _canaries_post = {**_pin_decoys, **_canaries_post}
             _resp = payload.get("tool_response", {})
             _resp_parts: list[str] = []
             if isinstance(_resp, dict):
@@ -2176,7 +2305,7 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
                     _resp_parts.append(str(_file_resp["content"])[:_SCAN_CAP_POST])
             elif isinstance(_resp, str):
                 _resp_parts.append(_resp[:_SCAN_CAP_POST])
-            _resp_text = "\n".join(_resp_parts)
+            _resp_text = _output_text(payload) if layout.pin else "\n".join(_resp_parts)
             if _resp_text:
                 from sandbox.connector import exfil_scan as _escan_post
 
@@ -2191,6 +2320,8 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
                         _pv = tool_input.get(_pk, "")
                         if _pv:
                             from sandbox.connector.tripwire import _normalise_path
+                            if layout.pin:
+                                _pv = os.path.normpath(os.path.join(payload["cwd"], str(_pv)))
                             _target = _normalise_path(str(_pv), layout.root)
                             break
                     _targeted_decoy = _target in _planted if _target else False
@@ -2261,16 +2392,26 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
 
     from sandbox.connector.recorder import FolderRecorder
 
-    recorder = FolderRecorder(
-        layout.root,
-        session_id=payload.get("session_id", ""),
-        originals_dir=layout.originals_dir,
-    )
+    root = layout.root
     if layout.pin:
+        from sandbox.connector.policy_versions import enforced_policy
+        from sandbox.connector.sessions import destination_policy, effective_root
+
+        destination_policy(layout, payload, enforced_policy(layout)[0])
         target_path = str(Path(payload["cwd"]) / target_path)
-    final = recorder.finalize_file(target_path, reason="post-tool finalize")
-    _log_snapshot(layout, final)
-    _write_change_entry(layout, payload, final)
+        root = effective_root(layout, target_path)
+        if root is None:
+            return {}
+
+    def finalize():
+        recorder = FolderRecorder(root, session_id=payload.get("session_id", ""),
+                                  originals_dir=layout.originals_dir)
+        final = recorder.finalize_file(target_path, reason="post-tool finalize")
+        _tag_checkout(layout, root, final)
+        _log_snapshot(layout, final)
+        _write_change_entry(layout, payload, final)
+
+    _once(layout, "finalize", finalize)
 
     return {}
 
@@ -2417,10 +2558,14 @@ def _write_change_entry(
         # (the raw rel is absolute, so its drive-letter colon `C:` is illegal in
         # a Windows filename and would silently fail the write).
         try:
-            rel_disp = str(Path(rel).resolve().relative_to(Path(layout.root).resolve()))
+            root = Path(final.get("worktree_root", layout.root))
+            rel_disp = str(Path(rel).resolve().relative_to(root.resolve()))
         except (ValueError, OSError):
             rel_disp = Path(rel).name or "file"
         rel_disp = rel_disp.replace("\\", "/")
+
+        if final.get("worktree_root"):
+            rel_disp = f"[worktree {root.name}] {rel_disp}"
 
         from sandbox.connector.recorder import last_snapshot
         latest = last_snapshot(layout, rel)
@@ -2471,7 +2616,8 @@ def _write_change_entry(
             f"Old sha : {old_sha or '(new file)'}\n"
             f"New sha : {new_sha or '(deleted)'}\n"
             f"Old copy: {old_ptr}\n"
-            + (f"Restore : sandbox restore \"{rel_disp}\"\n" if old_text is not None else "")
+            + (f"Restore : sandbox restore \"{rel if final.get('worktree_root') else rel_disp}\"\n"
+               if old_text is not None else "")
             + "-" * 68 + "\n"
             + (diff if diff else "(file deleted — see old copy above for the full prior version)")
             + "\n"
@@ -2533,7 +2679,16 @@ def main(argv: list[str] | None = None) -> int:
         raw = sys.stdin.read()
         layout = FolderLayout.discover(payload_cwd(raw) or ".")
         if layout is None:
-            # No sandbox here — do nothing, let the agent proceed.
+            from sandbox.connector import machine_state
+            if machine_state.claude() == "locked":
+                from sandbox.connector.machine_hook import pre
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = {}
+                if not payload or _input_problem(payload):
+                    return _emit(_pre_output("deny", BAD_INPUT_REASON))
+                return _emit(asyncio.run(pre("claude", payload, project=True)))
             return _emit(_pre_output(None, ""))
         result = asyncio.run(pre_tool_use_raw(raw, layout))
         return _emit(result)
@@ -2551,8 +2706,13 @@ def _main_post() -> int:
         payload = json.loads(raw) if raw.strip() else {}
         layout = FolderLayout.discover(payload.get("cwd") or ".")
         if layout is None:
-            return 0
-        result = asyncio.run(post_tool_use(payload, layout))
+            from sandbox.connector import machine_state
+            if machine_state.claude() != "locked":
+                return 0
+            from sandbox.connector.machine_hook import post
+            result = asyncio.run(post(payload, project=True))
+        else:
+            result = asyncio.run(post_tool_use(payload, layout))
         return _emit(result) if result else 0
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"SANDBOX: PostToolUse error (tool already ran): {exc}")

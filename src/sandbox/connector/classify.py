@@ -83,7 +83,7 @@ _AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 # Approver CLI subcommands: approvals come from a human's terminal only.
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
-     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt",
+     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt", "badge",
      "init", "uninstall", "--preset", "--replace-policy", "--codex-machine"}
 )
 # `2>&1`, `>/dev/null`: redirects that do not write to a file.

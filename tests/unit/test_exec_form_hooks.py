@@ -182,7 +182,9 @@ def test_doctor_checks_hook(tmp_path, doctor_claude):
     assert r.exit_code == 0, f"doctor failed: {r.output}"
     out = r.output.lower()
     # Should mention the hook check
-    assert "claude: protected" in out and "allow and deny" in out and "hook" in out
+    assert "claude: covered" in out and "hook" in out
+    r = runner.invoke(doctor_cmd, [str(tmp_path), "--json"])
+    assert "allow and deny" in r.stdout
 
 
 # ------------------------------------------------------------------ agy unquoted
