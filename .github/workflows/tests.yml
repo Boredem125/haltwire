@@ -6,6 +6,9 @@
 #                         connector (Class C) tests: the OSS connector must
 #                         work without anything the legacy code pulled in
 #
+# Each job runs in three parts on machines of their own (.github/scripts/part.py): the
+# whole suite takes longer than the 20 minutes a job may take on Windows.
+#
 # Each run uploads its JUnit XML. junit_gate.py fails on any failure or error
 # and writes the counts to the job summary; counts are recorded, not pinned,
 # so new tests never break CI. The per-test 30 s timeout comes from
@@ -32,13 +35,14 @@ defaults:
 
 jobs:
   pytest:
-    name: pytest (${{ matrix.os }})
+    name: pytest (${{ matrix.os }}, part ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        part: [1, 2, 3]
         include:
           # Windows-path tests, POSIX variant pending (A): they hard-code
           # C:\... paths, which on POSIX are relative names inside the folder.
@@ -77,19 +81,23 @@ jobs:
       - name: Run the suite
         env:
           BARE_PYTHON: ${{ runner.os == 'Windows' && format('{0}/cpython-embed/python.exe', runner.temp) || '' }}
-        run: >
-          PYTHONPATH=".github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest -q -p no:logging -p ci_bare_python
-          ${{ matrix.deselect }}
-          --junitxml "$RUNNER_TEMP/junit-pytest-${{ runner.os }}.xml"
+        run: |
+          git ls-files 'tests/**/test_*.py' \
+            | python .github/scripts/part.py ${{ matrix.part }}/3 > "$RUNNER_TEMP/tests.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/tests.txt") test files"
+          PYTHONPATH=".github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+            python -m pytest -q -p no:logging -p ci_bare_python \
+            ${{ matrix.deselect }} \
+            --junitxml "$RUNNER_TEMP/junit-pytest-${{ runner.os }}.xml" \
+            $(cat "$RUNNER_TEMP/tests.txt")
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         if: success() || failure()
         with:
-          name: junit-pytest-${{ runner.os }}
+          name: junit-pytest-${{ runner.os }}-${{ matrix.part }}
           path: ${{ runner.temp }}/junit-pytest-${{ runner.os }}.xml
       - name: Gate (no failures or errors; counts to summary)
         if: success() || failure()
-        run: python .github/scripts/junit_gate.py "$RUNNER_TEMP/junit-pytest-${{ runner.os }}.xml" --label "pytest ${{ runner.os }}" --min-tests 500
+        run: python .github/scripts/junit_gate.py "$RUNNER_TEMP/junit-pytest-${{ runner.os }}.xml" --label "pytest ${{ runner.os }} part ${{ matrix.part }}" --min-tests 500
       - name: No stray files in the checkout
         if: success() || failure()
         run: |
@@ -97,13 +105,14 @@ jobs:
           if [ -n "$stray" ]; then echo "Tests left files in the repo:"; echo "$stray"; exit 1; fi
 
   connector-standalone:
-    name: connector standalone (${{ matrix.os }})
+    name: connector standalone (${{ matrix.os }}, part ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        part: [1, 2, 3]
         include:
           - os: ubuntu-latest
             deselect: >-
@@ -136,7 +145,8 @@ jobs:
         env:
           BARE_PYTHON: ${{ runner.os == 'Windows' && format('{0}/cpython-embed/python.exe', runner.temp) || '' }}
         run: |
-          python .github/scripts/c_tests.py > "$RUNNER_TEMP/c_tests.txt"
+          python .github/scripts/c_tests.py \
+            | python .github/scripts/part.py ${{ matrix.part }}/3 > "$RUNNER_TEMP/c_tests.txt"
           echo "$(wc -l < "$RUNNER_TEMP/c_tests.txt") test files"
           PYTHONPATH=".github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
             python -m pytest -q -p no:logging -p ci_bare_python \
@@ -146,11 +156,11 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         if: success() || failure()
         with:
-          name: junit-connector-${{ runner.os }}
+          name: junit-connector-${{ runner.os }}-${{ matrix.part }}
           path: ${{ runner.temp }}/junit-connector-${{ runner.os }}.xml
       - name: Gate (no failures or errors; counts to summary)
         if: success() || failure()
-        run: python .github/scripts/junit_gate.py "$RUNNER_TEMP/junit-connector-${{ runner.os }}.xml" --label "connector ${{ runner.os }}" --min-tests 400
+        run: python .github/scripts/junit_gate.py "$RUNNER_TEMP/junit-connector-${{ runner.os }}.xml" --label "connector ${{ runner.os }} part ${{ matrix.part }}" --min-tests 400
       - name: No stray files in the checkout
         if: success() || failure()
         run: |

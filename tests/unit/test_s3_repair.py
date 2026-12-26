@@ -112,6 +112,8 @@ class Box:
     """One made-up installation: runtime py-b in use (v2, before that v1), py-a before it."""
 
     def __init__(self, top: Path, kind: str) -> None:
+        if _elevated() and (kind == "ps1" or not WINDOWS):
+            pytest.skip("the scripts refuse a test folder for an administrator")
         self.kind, self.top = kind, top
         self.script = SCRIPTS / f"repair.{kind}"
         top.mkdir(parents=True)

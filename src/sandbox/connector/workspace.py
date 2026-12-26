@@ -64,7 +64,10 @@ def storage(root: Path, *, create: bool = False) -> Path:
 
 @contextmanager
 def exclusive(path: Path, *, blocking: bool = True):
-    """An OS lock, also released if a writer dies. Never unlink a held lock."""
+    """An OS lock, also released if a writer dies. Never unlink a held lock.
+
+    Waits about 10 seconds for another holder, then raises OSError: a hook that waits for
+    ever blocks the agent without a word."""
     if _present(path):
         _plain(path)
     with path.open("a+b") as lock:
@@ -74,7 +77,15 @@ def exclusive(path: Path, *, blocking: bool = True):
             msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            end = time.monotonic() + (10 if blocking else 0)  # as long as LK_LOCK tries
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise
+                    time.sleep(0.02)
         yield
 
 

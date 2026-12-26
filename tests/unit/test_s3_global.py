@@ -105,8 +105,7 @@ def test_state_fails_closed(monkeypatch):
         path.write_bytes(b"{")
         assert (state.claude if path == mi.dropin() else state.codex)() == "unlocked"
         path.write_bytes(old)
-    for name in ("machine_hook.py", "launcher.py", "active.json", "python.exe" if os.name == "nt"
-                 else Path(sys.executable).name, "versions"):
+    for name in ("machine_hook.py", "launcher.py", "active.json", rt.base_python().name, "versions"):
         monkeypatch.setattr(cm, "_user_can_change", lambda p: p.name == name)
         assert state.claude() == state.codex() == "unlocked", name
 
@@ -133,7 +132,7 @@ def test_real_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "interpreter", real_interpreter)
     monkeypatch.setattr(rt, "python_files", real_python_files)
     monkeypatch.setattr(rt, "smoke", real_smoke)
-    monkeypatch.setattr(cm, "_user_can_change", lambda p: p == Path(sys.executable))
+    monkeypatch.setattr(cm, "_user_can_change", lambda p: p == rt.base_python())
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     for trap in ("sitecustomize.py", "sandbox/__init__.py", ".sandbox/hooks/pretooluse.py"):
@@ -147,7 +146,8 @@ def test_real_copy(tmp_path, monkeypatch):
     assert "Program Files" in entry["command"] and "launcher.py" in entry["command"]
     assert start(entry["command"], b'{"hook_event_name":"SessionStart"}', tmp_path) == {}
     assert not (tmp_path / "TRIPPED").exists()
-    assert list(rt.home().rglob(Path(sys.executable).name))
+    copied = rt.read_python(next((rt.home() / "runtime").iterdir()))
+    assert copied.is_file() and copied.is_relative_to(rt.home())
     assert state.codex() == "locked"
 
     if os.name == "nt":

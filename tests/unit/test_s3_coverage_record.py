@@ -176,6 +176,16 @@ def test_the_last_call_comes_from_registered_projects(place):
     assert agents["codex"]["last_call"]["time"] is None and agents["codex"]["last_call"]["reason"]
 
 
+def test_a_plain_file_between_the_session_folders_is_passed_over(place):
+    """On Linux and Mac, looking for a log below a file is another error than on Windows."""
+    place.folder()
+    now = time.time()
+    file = log(place.project, "claude-code", now - 100)
+    for number in range(20):  # a folder has no fixed order
+        (file.parent.parent / f"{number}.lock").write_text("")
+    assert place.agent("claude")["last_call"]["time"] == coverage.stamp(now - 100)
+
+
 def test_a_log_of_another_project_does_not_count(place):
     """The folder was replaced by one with an id that this key home did not give it."""
     place.folder()

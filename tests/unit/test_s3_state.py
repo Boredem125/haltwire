@@ -1,4 +1,5 @@
 """Rights on real files, the quick and the complete check, and what an upgrade removes."""
+import compileall
 import json
 import os
 import shutil
@@ -29,6 +30,7 @@ def icacls(path, *args):
     exe = cm._system32() / "icacls.exe"
     done = subprocess.run([str(exe), str(path), *args], capture_output=True, text=True, timeout=20)
     assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout
 
 
 @windows
@@ -48,7 +50,7 @@ def test_real_rights(tmp_path, extra, writable):
     icacls(folder, "/inheritance:r", "/grant:r", ADMINS + ":(OI)(CI)F", SYSTEM + ":(OI)(CI)F")
     if extra:
         icacls(folder, *extra)
-    assert cm._user_can_change(folder) is writable
+    assert cm._user_can_change(folder) is writable, icacls(folder)
 
 
 @windows
@@ -233,6 +235,27 @@ def test_original_python_only_where_a_copy_cannot_start(tree, monkeypatch, syste
     else:
         with pytest.raises(cm.MachineInstallError, match="did not start"):
             real_interpreter(tree)
+
+
+def test_the_test_suite_of_python_is_not_copied(tmp_path, monkeypatch):
+    """It holds files with deliberate syntax errors. They made the compile step, and with it the
+    whole copy, fail for every Python that was installed with its test suite."""
+    base = tmp_path / "base"
+    lib = base / ("Lib" if os.name == "nt" else "lib/python3.12")
+    for name, text in {"json/__init__.py": "", "json/test/kept.py": "", "test/__init__.py": "",
+                       "test/badsyntax.py": "print 'x'"}.items():
+        (lib / name).parent.mkdir(parents=True, exist_ok=True)
+        (lib / name).write_text(text)
+    exe = base / ("python.exe" if os.name == "nt" else "bin/python3.12")
+    exe.parent.mkdir(exist_ok=True)
+    exe.write_bytes(b"x")
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(rt.sysconfig, "get_path", lambda name: str(lib))
+    rt.copy_base(exe, tmp_path / "copy")
+    copied = tmp_path / "copy" / lib.relative_to(base)
+    assert (copied / "json/test/kept.py").is_file()
+    assert compileall.compile_dir(copied, quiet=2)
+    assert not (copied / "test").exists()
 
 
 def test_an_old_release_with_a_link_stays(tree, monkeypatch):

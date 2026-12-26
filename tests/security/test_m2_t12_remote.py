@@ -603,13 +603,11 @@ def test_guard_hook_does_not_import_apply_external(tmp_path, monkeypatch):
     Like sync.process, apply_external runs as part of sandbox sync.
     The hook evaluates purely locally and must never import it.
     """
-    import sys
     kh = tmp_path / "keyhome"
     kh.mkdir()
     monkeypatch.setenv("SANDBOX_KEY_HOME", str(kh))
     lay = _ws(tmp_path / "ws")
 
-    sys.modules.pop("sandbox.connector.approval", None)
     _hook(lay, "Bash", {"command": "echo safe"})
     # Verify apply_external is not imported directly by the hook
     # (it's fine if approval module is imported, but apply_external

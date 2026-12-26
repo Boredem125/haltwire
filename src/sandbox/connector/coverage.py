@@ -463,7 +463,7 @@ def _tail(path, seen, now) -> bool:
     """Add the calls at the end of one log. False if the log is longer."""
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # the second: a plain file next to the sessions
         return True
     if not stat.S_ISREG(info.st_mode):
         return True

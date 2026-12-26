@@ -108,6 +108,12 @@ def verify_python(exe):
 
 def copy_base(exe, target):
     base = Path(sys.base_prefix).resolve()
+    # Python's own test suite has files that can't be compiled, and is not needed.
+    tests = Path(sysconfig.get_path("stdlib")).resolve() / "test"
+
+    def without_tests(folder, names):
+        return {tests.name} & set(names) if Path(folder) == tests.parent else set()
+
     if os.name == "nt":
         unused = shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", "*._pth")
 
@@ -115,7 +121,7 @@ def copy_base(exe, target):
             skip = set(unused(folder, names))
             if Path(folder) == base:  # headers, Tcl/Tk, Store package data
                 skip |= {n for n in names if n not in ("DLLs", "Lib") and (base / n).is_dir()}
-            return skip
+            return skip | without_tests(folder, names)
 
         shutil.copytree(base, target, ignore=ignore)
         # Pin the search path even when Python registry entries exist.
@@ -123,9 +129,10 @@ def copy_base(exe, target):
         (target / (tag + "._pth")).write_bytes(b"Lib\nDLLs\n.\n")
         return target / exe.name
     # Never copy unrelated trees such as /usr. Preserve the base layout.
-    lib = Path(sysconfig.get_path("stdlib")).resolve()
-    shutil.copytree(lib, target / lib.relative_to(base), ignore=shutil.ignore_patterns(
-        "site-packages", "dist-packages", "__pycache__", "*.pyc"))
+    lib = tests.parent
+    unused = shutil.ignore_patterns("site-packages", "dist-packages", "__pycache__", "*.pyc")
+    shutil.copytree(lib, target / lib.relative_to(base),
+                    ignore=lambda folder, names: set(unused(folder, names)) | without_tests(folder, names))
     (target / "bin").mkdir()
     copied = target / "bin" / exe.name
     shutil.copyfile(exe, copied)

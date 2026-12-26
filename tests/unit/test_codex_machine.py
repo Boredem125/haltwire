@@ -135,7 +135,13 @@ def test_the_rights_probe_sees_an_ordinary_users_own_file(tmp_path):
         pytest.skip("runs as administrator")
     mine = tmp_path / "x.json"
     mine.write_text("{}", encoding="utf-8")
-    assert cm._user_can_change(mine) and cm._user_can_change(tmp_path)
+    for path in (mine, tmp_path):
+        if sys.platform == "win32":
+            assert cm._user_can_change(path)
+        else:  # the mode bits don't name the owner, who can always change them
+            assert not cm._owner_is_admin(path)
+        with pytest.raises(cm.MachineInstallError, match="ordinary user"):
+            cm.check(path)
     assert mine.read_text(encoding="utf-8") == "{}"
     system = Path(os.environ.get("SystemRoot", "C:/Windows")) if sys.platform == "win32" else Path("/etc")
     assert not cm._user_can_change(system) and cm._owner_is_admin(system)
