@@ -4,7 +4,7 @@ from sandbox.connector.signing import _SIGNED_FIELDS
 
 
 def test_readme_signature_scope():
-    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+    readme = (Path(__file__).resolve().parents[2] / "docs/GUIDE.md").read_text(encoding="utf-8")
     assert "signed audit chain" not in readme
     assert "signed, hash-chained audit log" not in readme
     section = readme.split("## What haltwire signs\n", 1)[1].split("\n## ", 1)[0]

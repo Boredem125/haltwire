@@ -459,7 +459,7 @@ def test_review_refresh_keeps_custom_handlers(place):
 
 
 def test_review_settings_edit_warning():
-    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
+    readme = (Path(__file__).parents[2] / "docs/GUIDE.md").read_text(encoding="utf-8")
     section = readme.split("## Move a project")[1].split("## ")[0]
     assert "Do not edit settings files during the move." in section
 

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" role="img" aria-label="haltwire: git status passes the wire and runs. pip install pandaz-csv stops at the wire and asks you, because it looks like pandas. Opening the bait file .env.backup freezes the agent.">
+<style>
+.ground{fill:#ffb000} .ink{fill:#17130a} .cmd{font-family:Consolas,Menlo,"DejaVu Sans Mono",monospace;font-weight:700;fill:#17130a}
+.say{font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;fill:#17130a;font-weight:600} .side{font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;fill:#17130a}
+@media (prefers-reduced-motion:no-preference){
+.ground{animation:ground 12s infinite} .wire{animation:wire 12s infinite}
+.one{animation:one 12s infinite} .two{animation:two 12s infinite} .three{animation:three 12s infinite}
+.a{animation:a 12s infinite} .b{animation:b 12s infinite}
+}
+@keyframes ground{0%,57.9%{fill:#ffb000}58%,94%{fill:#a9dcf2}100%{fill:#ffb000}}
+@keyframes wire{0%,25%{transform:none}25.7%{transform:translateX(7px)}26.6%{transform:translateX(-4px)}27.5%,57%{transform:none}57.8%{transform:translateX(9px)}58.6%{transform:translateX(-5px)}59.4%,100%{transform:none}}
+@keyframes one{0%{transform:translateX(-800px);animation-timing-function:linear}12%,97%{transform:none;opacity:1}100%{transform:none;opacity:0}}
+@keyframes two{0%,14%{transform:translateX(-560px);animation-timing-function:ease-in}25%{transform:translateX(5px)}26.5%{transform:translateX(-9px)}28%,97%{transform:none;opacity:1}100%{transform:none;opacity:0}}
+@keyframes three{0%,46%{transform:translateX(-560px);animation-timing-function:ease-in}57%,97%{transform:none;opacity:1}100%{transform:none;opacity:0}}
+@keyframes a{0%,29%{opacity:0}31%,97%{opacity:1}100%{opacity:0}}
+@keyframes b{0%,58%{opacity:0}59%,97%{opacity:1}100%{opacity:0}}
+</style>
+<rect class="ground" width="1200" height="420"/>
+<text class="side" x="40" y="40" font-size="21" text-anchor="start">your AI agent</text><text class="side" x="1160" y="40" font-size="21" text-anchor="end">your computer</text>
+<g class="one"><text class="cmd" x="569" y="92" font-size="29" text-anchor="start" textLength="174">git status</text></g>
+<g class="two"><text class="cmd" x="521" y="142" font-size="29" text-anchor="end" textLength="383">pip install pandaz-csv</text></g>
+<g class="a"><text class="say" x="569" y="142" font-size="27" text-anchor="start">Fake? It looks like “pandas”. You decide.</text></g>
+<g class="three"><text class="cmd" x="521" y="192" font-size="29" text-anchor="end" textLength="278">read .env.backup</text></g>
+<g class="b"><text class="say" x="569" y="192" font-size="27" text-anchor="start">That file is bait. Agent frozen.</text></g>
+<path class="ink" d="M358.4 304.6V372H331.4V308.7Q331.4 297.5 328.2 292.7Q325 287.9 317.8 287.9Q310.3 287.9 306.2 294.4Q302 300.9 302 312.5V372H275V227.6H302V283.7Q304.9 275.1 311.8 270.3Q318.8 265.6 328.6 265.6Q343.4 265.6 350.9 275.4Q358.4 285.2 358.4 304.6ZM438.4 323.2Q423.1 323.2 417.1 327.1Q411.1 331 411.1 340.5Q411.1 347.5 415.3 351.7Q419.4 355.9 426.6 355.9Q437.3 355.9 443.3 347.7Q449.2 339.6 449.2 325.1V323.2ZM476.2 312.7V372H449.2V360.4Q444.3 367.3 436.6 371Q428.9 374.7 419.6 374.7Q401.9 374.7 392 365.3Q382.1 356 382.1 339.2Q382.1 321 393.9 312.3Q405.7 303.6 430.4 303.6H449.2V299.1Q449.2 292.5 444.4 289.1Q439.7 285.7 430.4 285.7Q420.6 285.7 411.5 288.2Q402.4 290.6 392.4 296V272.8Q401.4 269.1 410.7 267.4Q420 265.6 430.4 265.6Q455.7 265.6 466 275.9Q476.2 286.2 476.2 312.7ZM666.2 238.6V268.1H701.7V289H666.2V338.1Q666.2 345.1 669.6 348.1Q673 351.1 680.9 351.1H701.7V372H678.9Q655.5 372 647.3 364.5Q639 357.1 639 336.8V289H612.5V268.1H639V238.6ZM716.6 268.1H739.2L751.6 347.7L762.8 295.3H784.8L795.8 347.7L808.3 268.1H831L812.1 372H786.4L773.7 318L761.2 372H735.4ZM851.5 268.1H905.3V351.1H939.1V372H844.2V351.1H878.1V289H851.5ZM878.1 217.5H905.3V249.3H878.1ZM1052.1 296.8Q1047.7 292.7 1041.7 290.6Q1035.7 288.6 1028.6 288.6Q1020 288.6 1013.5 291.6Q1007.1 294.6 1003.5 300.4Q1001.3 303.9 1000.4 308.9Q999.5 313.9 999.5 324.1V372H972.4V268.1H999.5V284.2Q1003.5 275.3 1011.8 270.5Q1020 265.6 1031.1 265.6Q1036.7 265.6 1042 266.9Q1047.3 268.3 1052.1 270.9ZM1162 366.9Q1152.5 370.8 1142.7 372.7Q1132.9 374.7 1121.9 374.7Q1095.8 374.7 1082.1 360.7Q1068.3 346.8 1068.3 320.5Q1068.3 295.1 1081.6 280.3Q1094.8 265.6 1117.7 265.6Q1140.8 265.6 1153.6 279.3Q1166.4 293 1166.4 317.8V328.9H1095.9Q1096 341.1 1103.2 347.1Q1110.3 353.2 1124.5 353.2Q1133.9 353.2 1143 350.5Q1152.1 347.8 1162 341.9ZM1139 308.5Q1138.8 297.7 1133.5 292.2Q1128.1 286.6 1117.7 286.6Q1108.4 286.6 1102.8 292.4Q1097.2 298.1 1096.2 308.5Z"/>
+<rect class="ink wire" x="534" y="-10" width="22" height="440"/>
+</svg>
