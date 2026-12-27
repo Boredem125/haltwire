@@ -100,7 +100,7 @@ Close your agents and `watch`, then run this in each project folder:
 npx haltwire@latest init
 ```
 
-This installs the new version and refreshes the hooks. Your policy and audit log stay as they are. A folder set up before 0.1.9 asks more often until you switch it to a template:
+This installs the new version and refreshes the hooks. The first time, 0.2.0 shows you the existing policy and asks `keep, solo or cancel`. Type `keep`: your policy and audit log stay as they are. Until then the old hook goes on protecting the folder. A folder set up before 0.1.9 asks more often until you switch it to a template:
 
 ```bash
 npx haltwire@latest init --preset solo --replace-policy
