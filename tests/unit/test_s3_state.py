@@ -269,6 +269,7 @@ def test_the_test_suite_of_python_is_not_copied(tmp_path, monkeypatch):
     exe.write_bytes(b"x")
     monkeypatch.setattr(sys, "base_prefix", str(base))
     monkeypatch.setattr(rt.sysconfig, "get_path", lambda name: str(lib))
+    monkeypatch.setattr(rt, "framework", lambda: False)  # that layout: test_machine_framework.py
     rt.copy_base(exe, tmp_path / "copy")
     copied = tmp_path / "copy" / lib.relative_to(base)
     assert (copied / "json/test/kept.py").is_file()
