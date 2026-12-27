@@ -163,14 +163,19 @@ class FolderLayout:
         home anyway. None without a usable key home: then nothing is remembered."""
         if self.external:
             return self.session_dir
+        folder = self.consent_home
+        return folder / self.pin["generation"] if self.pin and folder else folder
+
+    @property
+    def consent_home(self) -> Path | None:
+        """The folder in the key home for a project that keeps its data in `.sandbox`."""
         from sandbox.connector import keyhome
 
         home = keyhome.key_home_root()
         if home is None or keyhome._inside(home, self.root) or keyhome._inside(self.root, home):
             return None
         name = hashlib.sha256(os.path.normcase(self.base).encode("utf-8", "surrogatepass")).hexdigest()
-        folder = home / "consent" / name
-        return folder / self.pin["generation"] if self.pin else folder
+        return home / "consent" / name
 
     @property
     def remembered(self) -> Path | None:

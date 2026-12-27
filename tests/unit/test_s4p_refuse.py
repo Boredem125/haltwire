@@ -145,9 +145,8 @@ def test_change_while_the_question_is_open(pair, monkeypatch):
     def show_then_change(plan):
         prompt(plan)
         policy = load_policy(FolderLayout(main).policy_file)
-        policy.network.allow_hosts.append("example.com")
+        policy.deny_tools.append("WebFetch")
         save_policy(policy, FolderLayout(main).policy_file)
-        FolderLayout(main).policy_file.parent.joinpath("policy_history/head.json").unlink()
 
     monkeypatch.setattr(worktree_adopt, "_show", show_then_change)
     assert "changed in the meantime" in adopt(tree, ok=False)

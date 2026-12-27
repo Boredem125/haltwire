@@ -117,6 +117,7 @@ def test_a_managed_folder_refuses(tmp_path, monkeypatch):
 
 def test_an_upgraded_folder_keeps_its_approved_state(tmp_path):
     """The new policy fields must not look like a hand edit."""
+    from sandbox.connector import policy_accepted
     from sandbox.connector.install import init
 
     init(tmp_path, claude=False, mcp=False)
@@ -131,5 +132,6 @@ def test_an_upgraded_folder_keeps_its_approved_state(tmp_path):
     head["folder"] = pv.store(layout, old)
     pv._head_file(layout).write_text(json.dumps(head), encoding="utf-8")
     layout.policy_file.write_text(json.dumps(old), encoding="utf-8")
+    policy_accepted.forget(layout)  # such a folder has no copy outside the project yet
     info = pv.version_info(layout)
     assert info["state"] == "approved" and info["folder"] == pv.short(head["folder"])

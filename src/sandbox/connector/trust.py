@@ -10,7 +10,7 @@ from pathlib import Path
 
 import click
 
-from sandbox.connector import keyhome, presets
+from sandbox.connector import keyhome, policy_accepted, presets
 from sandbox.connector.layout import PRESERVING, FolderLayout
 from sandbox.connector.policy import FolderPolicy
 from sandbox.connector.workspace import WorkspaceError, _plain, _present, _read, storage, trusted
@@ -64,6 +64,15 @@ def _check_replacement(layout: FolderLayout) -> str | None:
     return legacy_id
 
 
+def show_fields(old: dict, new: dict, fields: list[str]) -> None:
+    for field in fields:
+        a, b = old, new
+        for key in field.split("."):
+            a = a.get(key) if isinstance(a, dict) else None
+            b = b.get(key) if isinstance(b, dict) else None
+        click.echo(f"  {json.dumps(field)}  {json.dumps(a)} -> {json.dumps(b)}")
+
+
 def _review(layout: FolderLayout, legacy: bool) -> str | None:
     from sandbox.connector.policy_versions import loosened_fields
 
@@ -75,12 +84,7 @@ def _review(layout: FolderLayout, legacy: bool) -> str | None:
     solo = presets.build("solo").model_dump()
     click.echo("Existing policy compared with solo. Looser or unclassified changes:")
     fields = loosened_fields(solo, current)
-    for field in fields:
-        a, b = solo, current
-        for key in field.split("."):
-            a = a.get(key) if isinstance(a, dict) else None
-            b = b.get(key) if isinstance(b, dict) else None
-        click.echo(f"  {json.dumps(field)}  {json.dumps(a)} -> {json.dumps(b)}")
+    show_fields(solo, current, fields)
     if not fields:
         click.echo("  No looser settings detected.")
     if legacy:
@@ -138,6 +142,7 @@ def prepare(layout: FolderLayout) -> str | None:
     keep = _review(source, bool(legacy_id)) if had_policy else None
     if layout.remembered:
         layout.remembered.unlink(missing_ok=True)  # consent for what was here before
+    policy_accepted.forget(layout)
     if legacy_id and keep is not None:
         if _check_replacement(source) != legacy_id:
             raise WorkspaceError("Registration changed during review. Run haltwire init again.")

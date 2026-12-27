@@ -89,7 +89,8 @@ _APPROVER_SUBCOMMANDS = frozenset(
 # Subcommands of a group that change a check or a review. SEC-25: `policy propose` is half of a
 # two-person change; the agent must not file it under a name of its choosing.
 _APPROVER_GROUPS = {
-    "policy": {"propose", "allow-shell", "allow-host", "set-trigger", "forget", "baseline", "reject-change"},
+    "policy": {"propose", "allow-shell", "allow-host", "set-trigger", "forget", "baseline", "reject-change",
+               "accept", "restore"},
     "semantic": {"enable", "disable", "trust", "untrust", "clear-taint"},
     "governance": {"use"},
     "retention": {"--apply"},

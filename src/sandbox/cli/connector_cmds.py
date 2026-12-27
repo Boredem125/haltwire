@@ -238,7 +238,10 @@ def _save_edit(layout, policy, what: str, actor: str | None = None) -> bool:
     from sandbox.connector.policy_versions import apply_edit
 
     actor = actor or default_reviewer()
-    out = apply_edit(layout, policy, actor, what)
+    try:
+        out = apply_edit(layout, policy, actor, what)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     if out["status"] == "applied":
         click.echo(f"  (only tightens the policy: applied and recorded as version {out['version']} by {actor})")
     if out["status"] != "proposed":
@@ -433,9 +436,13 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
         from sandbox.connector.layout import FolderLayout
 
         layout = FolderLayout(result["root"])
-        if not pv.is_versioned(layout):
+        # A new template replaces a policy that somebody else changed: that one needs no version.
+        if not pv.is_versioned(layout) and not (had_policy and replace_policy and pv.foreign_changes(layout)):
             who = default_reviewer()
-            entry = pv.baseline(layout, who, "initial policy written by sandbox init")[0]
+            try:
+                entry = pv.baseline(layout, who, "initial policy written by sandbox init")[0]
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
             click.echo(f"  version:  {entry['version']} (baseline, recorded by {who})")
     if had_policy and replace_policy:
         from sandbox.connector import policy_versions as _pv
@@ -447,7 +454,7 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
             entry = _pv.replace(_Layout(result["root"]), fresh, _who_am_i(), f"init --preset {chosen} --replace-policy")
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        click.echo(f"  policy replaced: version {entry['version']}, the old one stays in the history")
+        click.echo(f"  policy replaced: version {entry['version']}, an approved older one stays in the history")
     if had_policy and not replace_policy:
         from sandbox.connector.policy import load_policy as _load
 
@@ -689,7 +696,7 @@ def status_cmd(path: str, as_json: bool) -> None:
     """Show connector status and pending escalations."""
     import json as _json
 
-    from sandbox.connector.policy import load_policy
+    from sandbox.connector.policy_versions import policy_in_force
     from sandbox.connector.queue import EscalationQueue
 
     layout = _user_layout(path)
@@ -737,7 +744,7 @@ def status_cmd(path: str, as_json: bool) -> None:
         click.echo("Approve is refused until the Git problem is resolved.")
         return
 
-    policy = load_policy(layout.policy_file)
+    policy = policy_in_force(layout)
     queue = EscalationQueue(layout)
     pending = queue.list_pending()
     from sandbox.connector.audit import audit_error
@@ -1425,7 +1432,7 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
 
     from sandbox.connector.approval import default_reviewer
     from sandbox.connector.oversight import assess_fatigue, response_text
-    from sandbox.connector.policy import load_policy
+    from sandbox.connector.policy_versions import policy_in_force
 
     reviewer = reviewer or default_reviewer()
     project = oq.one_project(layout)
@@ -1470,7 +1477,7 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
         click.echo(f"          (use `haltwire explain {rid}` for the full breakdown)")
         fatigue = assess_fatigue(layout, reviewer)
         if fatigue.fatigued:
-            cfg = load_policy(layout.policy_file).oversight
+            cfg = policy_in_force(layout).oversight
             click.echo(f"WARNING : approval fatigue: {'; '.join(fatigue.reasons)}. "
                        f"Your approvals now need {response_text(cfg)}.")
         _drop_typed_ahead()
@@ -2117,10 +2124,15 @@ def _describe_version(v: dict) -> str:
     if state == "unversioned":
         return (f"{v.get('folder')}{gov} (unversioned: no approved version yet; "
                 "run `sandbox policy baseline` to start change control)")
+    if state == "drift" and v.get("versioned") is False:
+        return (f"CHANGED OUTSIDE HALTWIRE ({', '.join(v.get('drift') or [])}). Enforcing {v.get('folder')}: the "
+                "policy you accepted, tightened by any stricter on-disk settings. Look at the change with "
+                "`haltwire policy accept`, or undo it with `haltwire policy restore`.")
     if state == "drift":
         return (f"DRIFT in {', '.join(v.get('drift') or [])}: on disk {v.get('on_disk')} is not the approved "
                 f"{v.get('approved')}. Enforcing {v.get('folder')}: the approved version, tightened by any "
-                "stricter on-disk settings. See `sandbox policy diff approved current`.")
+                "stricter on-disk settings. See `sandbox policy diff approved current`, undo with "
+                "`haltwire policy restore`.")
     return str(v)
 
 
@@ -2133,10 +2145,10 @@ def _pv_ref(layout, ref: str, governance: bool):
 
     kind = pv.GOVERNANCE if governance else pv.FOLDER
     if ref == "approved":
-        sha = pv.read_head(layout).get(kind)
-        if not sha:
+        content = pv.accepted_content(layout, kind)
+        if content is None:
             raise click.ClickException(f"no approved {kind} version yet")
-        return f"approved ({pv.short(sha)})", pv.load_object(layout, sha)
+        return f"approved ({pv.short(pv.sha256_of(content))})", content
     if ref == "current":
         disk = pv.folder_content(layout)
         if kind == pv.FOLDER:
@@ -2352,6 +2364,83 @@ def policy_diff(a: str, b: str, path: str, is_gov: bool) -> None:
     click.echo(text or "No differences.")
     for line in pv.summarize(a_content, b_content) if text else []:
         click.echo(f"# {line}")
+
+
+def _repair_accepted(layout, head: dict) -> None:
+    """The accepted copy in the key home is damaged: a person confirms the version in the project."""
+    from sandbox.connector import policy_versions as pv
+    from sandbox.connector import presets, trust
+    from sandbox.connector.approval import default_reviewer
+
+    if not trust.interactive():
+        raise ValueError("run this in a terminal, so that you can read the policy first")
+    solo, approved = presets.build("solo").model_dump(), pv.load_object(layout, head[pv.FOLDER])
+    click.echo("The copy of your policy outside the project is damaged. The approved version in the project, "
+               "compared with solo (looser or without a stricter direction):")
+    if approved is not None:
+        approved = pv.normalize_folder(approved)
+        trust.show_fields(solo, approved, pv.loosened_fields(solo, approved))
+    if not click.confirm(f"Is {pv.short(head[pv.FOLDER])} the version that was approved, and should it be used?"):
+        click.echo("Not changed. The shipped defaults stay in force.")
+        return
+    click.echo(f"Repaired: {pv.repair_copy(layout, default_reviewer(), head)} is in force now.")
+
+
+@policy_group.command("accept")
+@click.argument("path", default=".")
+def policy_accept(path: str) -> None:
+    """Look at a policy.json that was changed outside haltwire, and use it if you agree."""
+    from sandbox.connector import policy_accepted, trust
+    from sandbox.connector import policy_versions as pv
+    from sandbox.connector.approval import default_reviewer
+
+    layout = _semantic_layout(path)
+    try:
+        head = dict(pv.read_head(layout))
+        damaged = bool((policy_accepted.read(layout) or {}).get("damaged"))
+        if head.get(pv.FOLDER) and not damaged:
+            pv.accept_file(layout, "", "")  # says what to do instead
+        if head.get(pv.FOLDER):
+            _repair_accepted(layout, head)
+            return
+        new = pv.folder_content(layout)
+        gov = pv.read_governance(layout, new.get("semantic", {}).get("governance_policy", ""))
+        shown = pv.sha256_of({"folder": new, "governance": gov})
+        found = pv.foreign_changes(layout)
+        if not found:
+            click.echo("Nothing to accept: policy.json is not looser than the policy in force.")
+            return
+        if not trust.interactive():
+            raise ValueError("run this in a terminal, so that you can read the change first")
+        old = pv.accepted_content(layout, pv.FOLDER)
+        click.echo("Changed outside haltwire, looser or without a stricter direction:")
+        trust.show_fields(pv.normalize_folder(old) if old else {}, new, [f for f in found if f.split(".")[0] in new])
+        for name in found:
+            if name.split(".")[0] not in new:
+                click.echo(f"  {ascii(name)[1:-1]}")
+        for line in pv.summarize(pv.accepted_content(layout, pv.GOVERNANCE), gov):
+            click.echo(f"  {ascii(line)[1:-1]}")
+        if not click.confirm("Did you, or somebody you trust, make this change, and should it be used?"):
+            click.echo("Not accepted. Undo it with `haltwire policy restore`.")
+            return
+        version = pv.accept_file(layout, default_reviewer(), "accepted a change made outside haltwire", shown)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Accepted: {version} is in force now.")
+
+
+@policy_group.command("restore")
+@click.argument("path", default=".")
+def policy_restore(path: str) -> None:
+    """Undo changes to policy.json that were made outside haltwire."""
+    from sandbox.connector import policy_versions as pv
+    from sandbox.connector.approval import default_reviewer
+
+    try:
+        changed = pv.restore(_semantic_layout(path), default_reviewer())
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Restored: {', '.join(changed)}" if changed else "Nothing to restore.")
 
 
 @policy_group.command("baseline")

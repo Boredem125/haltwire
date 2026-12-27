@@ -527,6 +527,9 @@ def init(
 
             policy = presets.build(preset)
         policy.auto_allow = auto_allow
+        from sandbox.connector import policy_accepted
+
+        policy_accepted.forget(layout)  # of an earlier setup in this folder
         save_policy(policy, layout.policy_file)
 
     # session.json — capture the absolute interpreter + package src.

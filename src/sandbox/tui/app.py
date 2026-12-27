@@ -814,8 +814,8 @@ class HaltwireApp(Answering, App[None]):
         from sandbox.connector.aikey import get_key, key_source
         ks = key_source()
         try:
-            from sandbox.connector.policy import load_policy
-            _intent = getattr(load_policy(self._layout.policy_file), "intent", None)
+            from sandbox.connector.policy_versions import policy_in_force
+            _intent = getattr(policy_in_force(self._layout), "intent", None)
             judge_on = bool(getattr(_intent, "enabled", False))
         except Exception:  # noqa: BLE001
             judge_on = False

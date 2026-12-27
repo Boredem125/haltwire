@@ -274,14 +274,12 @@ def _pin_and_audit(layout, reviewer_id: str, public_key_hex: str) -> None:
 
     # ADR 0007 2.4: keys.enrol: explicit refuses unenrolled (unpinned) reviewers.
     # Every pin path goes through here, so this is the single enforcement point.
-    from sandbox.connector.policy import load_policy as _load_pol
+    from sandbox.connector.policy_versions import enforced_policy, policy_in_force
 
     try:
-        from sandbox.connector.policy_versions import enforced_policy
-
         _pol, _ = enforced_policy(layout)
-    except Exception:  # noqa: BLE001 - fall back to file on disk
-        _pol = _load_pol(layout.policy_file)
+    except Exception:  # noqa: BLE001 - it could not record something; the same policy without that
+        _pol = policy_in_force(layout)
     if getattr(getattr(_pol, "keys", None), "enrol", "first_use") == "explicit":
         raise keyhome.NotEnrolledError(
             f"reviewer {reviewer_id!r} is not enrolled; "

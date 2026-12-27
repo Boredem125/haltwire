@@ -19,6 +19,7 @@ from sandbox.connector.hook_eval import pre_tool_use
 from sandbox.connector.install import init
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import ClassificationRule, FolderPolicy, load_policy, save_policy
+from sandbox.connector.policy_versions import accept_file
 from sandbox.connector.queue import EscalationQueue
 from sandbox.connector.risk import BAND_CRITICAL, PROD_CRITICAL_AT, RiskAssessment, RiskFactor, assess
 from sandbox.governance.evaluate import evaluate
@@ -57,6 +58,7 @@ def configure(layout, *, environment=None, rules=None):
     policy.environment = environment
     policy.classification = [ClassificationRule(**r) for r in (rules or [])]
     save_policy(policy, layout.policy_file)
+    accept_file(layout, "ann", "test setup")
 
 
 def _events(layout):

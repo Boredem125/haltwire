@@ -146,11 +146,11 @@ def _ask(question: oq.Question, reviewer: str, settled: set, label: str = "") ->
 
 def _warn_fatigue(layout, reviewer: str) -> None:
     from sandbox.connector.oversight import assess_fatigue, response_text
-    from sandbox.connector.policy import load_policy
+    from sandbox.connector.policy_versions import policy_in_force
 
     fatigue = assess_fatigue(layout, reviewer)
     if fatigue.fatigued:
-        needs = response_text(load_policy(layout.policy_file).oversight)
+        needs = response_text(policy_in_force(layout).oversight)
         click.echo(f"WARNING : approval fatigue: {'; '.join(fatigue.reasons)}. Your approvals now need {needs}.")
 
 

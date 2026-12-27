@@ -149,7 +149,7 @@ def last_activity(local: FolderLayout) -> float:
 def look(root: Path) -> Plan:
     """Check the state of both projects. Changes nothing, and is repeated under the lock."""
     from sandbox.connector.native_prompt import effective_native_prompt
-    from sandbox.connector.policy_versions import enforced_policy
+    from sandbox.connector.policy_versions import enforced_policy, under_change_control
     from sandbox.connector.policy_words import looser
     from sandbox.connector.sync.state import is_managed
 
@@ -189,7 +189,7 @@ def look(root: Path) -> Plan:
     for layout, shown in ((local, a), (main, b)):
         policy, info = enforced_policy(layout)
         shown.update(policy.model_dump())
-        shown["native_prompt"] = effective_native_prompt(policy, info.get("state") != "unversioned")
+        shown["native_prompt"] = effective_native_prompt(policy, under_change_control(info))
     reviewers = sorted(keyhome.read_pins(local))
     _check_reviewers(root, main, reviewers, looser(a, b))
     ids = [keyhome.workspace_id(layout, create=False) for layout in (local, main)]

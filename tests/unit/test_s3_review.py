@@ -29,6 +29,7 @@ from sandbox.connector import (
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.machine_hook import HookCall
 from sandbox.connector.policy import load_policy, save_policy
+from sandbox.connector.policy_versions import accept_file
 from tests.unit.test_s3_machine_hook import SID, decide, event, start
 from tests.unit.test_s3_shared_hooks import (  # noqa: F401 - folder is a fixture
     answer,
@@ -90,6 +91,7 @@ def test_judge_deadline(folder, monkeypatch, capsys):
     policy.intent.enabled = True
     policy.intent.timeout_seconds = 10  # the shortest a policy file can ask for
     save_policy(policy, layout.policy_file)
+    accept_file(layout, "ann", "judge")
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     monkeypatch.setenv("HALTWIRE_TEST_MODE", "1")
     monkeypatch.setenv("HALTWIRE_TEST_JUDGE_SLEEP", "20")
@@ -339,6 +341,7 @@ def test_run_by_the_broker_is_not_blocked(folder):
     policy = load_policy(layout.policy_file)
     policy.escalation_timeout_seconds = 30
     save_policy(policy, layout.policy_file)
+    accept_file(layout, "ann", "longer wait")
     child = ctx.Process(target=worker, args=("claude", call, "machine", ready, replies))
     child.start()
     assert answer(layout, pending(layout))["status"] == "executed"

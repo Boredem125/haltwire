@@ -103,11 +103,11 @@ class DecisionRequest(BaseModel):
 @router.get("/status")
 async def connector_status(request: Request, root: str = Query(...)) -> dict[str, Any]:
     """Policy, triggers, and pending count for a folder."""
-    from sandbox.connector.policy import load_policy
+    from sandbox.connector.policy_versions import policy_in_force
     from sandbox.connector.queue import EscalationQueue
 
     layout = _layout(request, root)
-    policy = load_policy(layout.policy_file)
+    policy = policy_in_force(layout)
     pending = EscalationQueue(layout).list_pending()
     return {
         "root": str(layout.root),

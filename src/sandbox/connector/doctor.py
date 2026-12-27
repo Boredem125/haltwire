@@ -288,6 +288,11 @@ def _layout(lo: FolderLayout, warnings: list[str]) -> str:
                                                    optional=False))
     except ValueError:
         raise Uncertain("invalid .sandbox/policy.json") from None
+    from sandbox.connector.policy_versions import version_info
+
+    if drift := version_info(lo).get("drift"):
+        warnings.append(f"The policy was changed outside haltwire ({', '.join(drift)}). Only stricter settings "
+                        "of it count. See `haltwire policy diff approved current`, undo with `haltwire policy restore`.")
     patterns = policy.shell.allow_patterns
     for pattern, sample in stale_patterns(patterns):
         warnings.append(f"allow_patterns entry {patterns.index(pattern) + 1} matches {sample}. "

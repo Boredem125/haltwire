@@ -228,6 +228,22 @@ Folders set up before 0.1.9 keep their policy and ask more often until you switc
 Set the top-level `deny_tools` field in `.sandbox/policy.json` to a list of exact tool names, such as `["Write", "Bash"]`.
 For Codex, Antigravity and Gemini shell calls, either `Bash` or `PowerShell` blocks both shells, and the host's original tool name also works.
 
+## Change the policy by hand
+
+You can edit `.sandbox/policy.json` yourself. **Stricter** settings count from the next tool call.
+**Looser** ones don't count until you agree, because a test or build script that already runs in
+your project could have written them:
+
+```bash
+haltwire policy accept     # shows what became looser and asks you; for a folder without policy versions
+haltwire policy restore    # undoes changes that were made outside haltwire
+```
+
+haltwire keeps the policy you accepted last in your key home, outside the project. `haltwire init`
+starts policy versions, and then a second reviewer has to agree to a looser policy
+(`haltwire policy propose`). `haltwire status` and `haltwire doctor` tell you about a changed file.
+A program that deliberately changes the key home of your own user account is not stopped by this.
+
 ## Block files from being read
 
 Add the files to `read.deny_globs` in `.sandbox/policy.json`. It works from the next tool call:

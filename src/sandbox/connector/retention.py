@@ -27,7 +27,7 @@ from sandbox.connector.layout import FolderLayout
 
 _INCIDENT_EVENTS = {
     "denied", "governance_denied", "semantic_injection_detected", "rate_limited",
-    "policy_drift", "policy_changed_unversioned",
+    "policy_drift", "policy_changed_unversioned", "policy_restored", "policy_copy_repaired",
 }
 _REVIEWED_EVENTS = {
     "shell_escalated", "shell_decided", "tool_call_escalated", "tool_call_grant_used",

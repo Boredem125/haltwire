@@ -35,13 +35,13 @@ def _layout(path: str):
 def native_prompt_status(path: str) -> None:
     """Show whether native_prompt is enabled for this folder."""
     from sandbox.connector.native_prompt import effective_native_prompt
-    from sandbox.connector.policy_versions import enforced_policy
+    from sandbox.connector.policy_versions import enforced_policy, under_change_control
 
     layout = _layout(path)
     # What the hook enforces, not just what the file says: a hand edit in a
     # versioned folder does not count until it is approved.
     policy, info = enforced_policy(layout)
-    if effective_native_prompt(policy, info.get("state") != "unversioned"):
+    if effective_native_prompt(policy, under_change_control(info)):
         click.echo("Native prompt: on (ordinary holds are answered in the Claude window)")
     else:
         click.echo("Native prompt: off (every hold waits in haltwire watch)")

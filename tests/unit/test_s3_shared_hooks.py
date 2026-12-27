@@ -14,6 +14,7 @@ import pytest
 from sandbox.connector import approval, codex_adapter, hook_eval, install, machine_state, trust
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import load_policy, save_policy
+from sandbox.connector.policy_versions import accept_file
 from sandbox.connector.queue import EscalationQueue
 from tests.unit.test_s3_machine_hook import decide, event, start
 
@@ -126,6 +127,7 @@ def short_wait(layout, dual=False):
     if dual:
         policy.dual_control = ["network"]
     save_policy(policy, layout.policy_file)
+    accept_file(layout, "ann", "short wait")
 
 
 def test_dual_after_timeout(folder):
@@ -233,6 +235,7 @@ def test_native_pair(folder, monkeypatch):
     policy.native_prompt = True
     policy.escalation_timeout_seconds = 0
     save_policy(policy, layout.policy_file)
+    accept_file(layout, "ann", "native prompt")
     call = event(folder, tool_input={"command": "curl https://example.org"})
     first = decide("claude", call)
     assert first["hookSpecificOutput"]["permissionDecision"] == "ask"

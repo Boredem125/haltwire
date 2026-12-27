@@ -141,9 +141,9 @@ class Fatigue:
 
 def _cfg(layout: FolderLayout, policy: Any = None) -> Any:
     if policy is None:
-        from sandbox.connector.policy import load_policy
+        from sandbox.connector.policy_versions import enforced_policy
 
-        policy = load_policy(layout.policy_file)
+        policy = enforced_policy(layout)[0]
     return policy.oversight
 
 
@@ -216,9 +216,9 @@ def check_approval(layout: FolderLayout, rec: dict[str, Any], reviewer_id: str,
     reason_required  refuse this approval: no adequate written reason given
     second_reviewer  treat the request as dual control from now on
     """
-    from sandbox.connector.policy import load_policy
+    from sandbox.connector.policy_versions import enforced_policy
 
-    policy = load_policy(layout.policy_file)
+    policy = enforced_policy(layout)[0]
     cfg = policy.oversight
     fatigue = assess_fatigue(layout, reviewer_id, policy, now) if cfg.enabled else None
     if fatigue is None or not fatigue.fatigued:
@@ -325,9 +325,9 @@ def compute_metrics(layout: FolderLayout, since: float | None = None, now: float
     pending requests to those created at or after it.
     """
     if policy is None:
-        from sandbox.connector.policy import load_policy
+        from sandbox.connector.policy_versions import enforced_policy
 
-        policy = load_policy(layout.policy_file)
+        policy = enforced_policy(layout)[0]
     cfg = policy.oversight
     now = time.time() if now is None else now
 

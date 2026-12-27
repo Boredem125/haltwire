@@ -22,16 +22,22 @@ Two policies decide what an agent may do in a folder: the folder policy
   chain as a ``policy_drift`` event, and every decision records which version
   made it (``policy_version``).
 
-A folder with no history yet ("unversioned") behaves as before: the file on
-disk is enforced as-is. ``sandbox init`` records the first version; older
-folders adopt one with ``sandbox policy baseline``.
+* **Accepted copy.** What a person accepted last is also kept in the key home
+  (``policy_accepted``), because code of the project can write to
+  ``.sandbox``. It decides what is approved; the history in the project is the
+  record of it. ``policy restore`` writes the project's files again from it.
+
+A folder with no history yet ("unversioned"): the file on disk is enforced, but
+a looser one than the accepted copy only after ``policy accept``. ``sandbox
+init`` records the first version; older folders adopt one with ``sandbox policy
+baseline``.
 
 Limits, stated plainly: reviewer identity is a reviewer id plus a key stored
 under ``.sandbox/state/keys`` (docs/TCB.md). "Proposer is not the approver"
 means two different ids with two different keys, not proven different people.
-Anyone who can write ``.sandbox/`` can also rewrite this history; the audit
-chain records each acceptance, which makes a rewrite detectable, not
-impossible.
+Anyone who can write the key home of the user can also change the accepted
+copy; the audit chain records each acceptance, which makes a rewrite
+detectable, not impossible.
 """
 from __future__ import annotations
 
@@ -44,6 +50,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from sandbox.connector import policy_accepted
 from sandbox.connector.layout import FolderLayout
 from sandbox.connector.policy import VERDICTS, FolderPolicy, load_policy, save_policy
 
@@ -107,14 +114,16 @@ def store(layout: FolderLayout, content: dict[str, Any]) -> str:
     """Write *content* to the store (once); return its full sha256."""
     sha = sha256_of(content)
     path = object_path(layout, sha)
-    if not path.exists():
+    if load_object(layout, sha) is None:
         _atomic_write(layout, path, canonical(content))
     return sha
 
 
 def load_object(layout: FolderLayout, sha: str) -> dict[str, Any] | None:
+    """None also if the text is not the one that the name stands for."""
     try:
-        return json.loads(object_path(layout, sha).read_bytes().decode("utf-8"))
+        raw = object_path(layout, sha).read_bytes()
+        return json.loads(raw.decode("utf-8")) if hashlib.sha256(raw).hexdigest() == sha else None
     except (OSError, ValueError):
         return None
 
@@ -174,11 +183,50 @@ def read_governance(layout: FolderLayout, ref: str) -> dict[str, Any] | None:
         return None
 
 
-def read_head(layout: FolderLayout) -> dict[str, Any]:
+def _project_head(layout: FolderLayout) -> dict[str, Any]:
     try:
-        return json.loads(_head_file(layout).read_text(encoding="utf-8"))
+        head = json.loads(_head_file(layout).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return head if isinstance(head, dict) else {}
+
+
+def read_head(layout: FolderLayout) -> dict[str, Any]:
+    """The approved versions. The accepted copy decides, not the file in the project."""
+    head, kept = _project_head(layout), policy_accepted.read(layout)
+    if kept is None or kept.get("damaged"):
+        return head
+    return {**{k: v for k, v in head.items() if k not in KINDS}, **kept["head"]}
+
+
+def accepted_content(layout: FolderLayout, kind: str) -> dict[str, Any] | None:
+    """The accepted policy, versioned or not. None if there is none (or it can't be read)."""
+    kept = policy_accepted.read(layout)
+    if kept is not None and not kept.get("damaged"):
+        return kept[kind]
+    sha = _project_head(layout).get(kind)
+    return load_object(layout, sha) if sha else None
+
+
+def _keep_first(layout: FolderLayout) -> None:
+    """A project from before 0.2.0 has no accepted copy yet: start with the policy it has."""
+    file = policy_accepted.path(layout)
+    if file is None or file.exists():
+        return
+    head = _project_head(layout)
+    try:
+        if head.get(FOLDER):
+            folder = load_object(layout, head[FOLDER])
+            governance = load_object(layout, head[GOVERNANCE]) if head.get(GOVERNANCE) else None
+            if folder is None or (head.get(GOVERNANCE) and governance is None):
+                return  # damaged: _evaluate reports it, and a person decides
+        else:
+            FolderPolicy.model_validate_json(layout.policy_file.read_bytes())
+            folder = folder_content(layout)
+            governance = read_governance(layout, folder.get("semantic", {}).get("governance_policy", ""))
+        policy_accepted.write(layout, head, folder, governance, first=True)
+    except (OSError, ValueError):
+        pass
 
 
 def is_versioned(layout: FolderLayout) -> bool:
@@ -366,11 +414,18 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
     disk_gov = read_governance(layout, disk_ref)
     disk_ids = {FOLDER: short(sha256_of(disk)), GOVERNANCE: short(sha256_of(disk_gov))}
 
+    kept = policy_accepted.read(layout)
     head = read_head(layout)
-    if not head.get(FOLDER):
+    versioned = bool(head.get(FOLDER))
+    if kept is None and not versioned:
         return disk, {**disk_ids, "state": "unversioned"}, None, False
 
-    approved = load_object(layout, head[FOLDER])
+    # With a damaged copy nobody knows what was accepted, and the history in the project can't say it.
+    damaged = bool(kept and kept.get("damaged"))
+    approved = None if damaged else accepted_content(layout, FOLDER)
+    if not versioned:
+        accepted_gov = accepted_content(layout, GOVERNANCE)
+        head = {FOLDER: sha256_of(approved) if approved is not None else "", GOVERNANCE: sha256_of(accepted_gov)}
     if approved is None:
         # The approved version is missing from the store: fall back to the
         # shipped defaults as the baseline, and report drift.
@@ -380,10 +435,10 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
     # The approved governance version counts only while the approved folder
     # policy still points at a governance file (an approved change can remove it).
     approved_gov_sha = head.get(GOVERNANCE) if approved.get("semantic", {}).get("governance_policy") else None
-    approved_gov = load_object(layout, approved_gov_sha) if approved_gov_sha else None
+    approved_gov = accepted_content(layout, GOVERNANCE) if approved_gov_sha else None
     approved_ids = {FOLDER: short(head[FOLDER]), GOVERNANCE: short(approved_gov_sha)}
 
-    folder_drift = sha256_of(disk) != head[FOLDER]
+    folder_drift = damaged or sha256_of(disk) != head[FOLDER]
     # Upgrade without drift: when a new connector release adds non-removable
     # protections (e.g. .codex/**) or new fields with safe defaults, the disk
     # policy (which re-injects protections on load) differs from the stored
@@ -396,7 +451,12 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
         if sha256_of(disk) == sha256_of(approved_normalised):
             folder_drift = False
     gov_drift = sha256_of(disk_gov) != approved_gov_sha
-    if not folder_drift and not gov_drift:
+    project = _project_head(layout)
+    history_drift = bool(kept) and not damaged and (
+        {k: project[k] for k in KINDS if project.get(k)} != kept["head"])
+    if not folder_drift and not gov_drift and not history_drift:
+        if not versioned:
+            return disk, {**disk_ids, "state": "unversioned"}, None, False
         # approved_ids, not disk_ids: after an upgrade the two hashes differ, and
         # records must name the version a reviewer actually approved.
         return disk, {**approved_ids, "state": "approved"}, None, False
@@ -417,9 +477,21 @@ def _evaluate(layout: FolderLayout) -> tuple[dict[str, Any], dict[str, Any], dic
         "state": "drift",
         "approved": approved_ids,
         "on_disk": disk_ids,
-        "drift": [k for k, d in ((FOLDER, folder_drift), (GOVERNANCE, gov_drift)) if d],
+        "drift": [k for k, d in ((FOLDER, folder_drift), (GOVERNANCE, gov_drift), ("history", history_drift)) if d],
     }
+    if not versioned:
+        info["versioned"] = False  # nothing here was agreed by two people
     return effective, info, materialize, True
+
+
+def under_change_control(info: dict[str, Any]) -> bool:
+    """From a version info: False only for a folder that is known to have no approved version."""
+    return info.get("state") != "unversioned" and info.get("versioned", True)
+
+
+def policy_in_force(layout: FolderLayout) -> FolderPolicy:
+    """What counts now, to show it. Records and stores nothing, unlike :func:`enforced_policy`."""
+    return FolderPolicy.model_validate(_evaluate(layout.policy_owner)[0])
 
 
 def version_info(layout: FolderLayout) -> dict[str, Any]:
@@ -576,6 +648,7 @@ def enforced_policy(layout: FolderLayout) -> tuple[FolderPolicy, dict[str, Any]]
     """
     checkout = layout
     layout = layout.policy_owner
+    _keep_first(layout)
     effective, info, materialize, drifted = _evaluate(layout)
     if drifted:
         store(layout, effective)
@@ -689,7 +762,8 @@ def _report_drift(layout: FolderLayout, info: dict[str, Any], policy: FolderPoli
     }
     audit(layout, record)
     _activity(layout, f"POLICY DRIFT  on disk {info.get('on_disk')} != approved {info.get('approved')}; "
-                      "enforcing the stricter of the two. Review with `sandbox policy diff approved current`.")
+                      "enforcing the stricter of the two. Review with `sandbox policy diff approved current`"
+                      ", undo with `sandbox policy restore`.")
     try:
         from sandbox.connector import alerts
 
@@ -926,6 +1000,16 @@ def _accept(layout: FolderLayout, kind: str, content: dict[str, Any], *, by: str
     return entry
 
 
+def _content_of(layout: FolderLayout, kind: str, sha: str | None) -> dict[str, Any] | None:
+    """A version by its hash, also if only the accepted copy still has it."""
+    if not sha:
+        return None
+    found = load_object(layout, sha)
+    if found is None and read_head(layout).get(kind) == sha:
+        found = accepted_content(layout, kind)
+    return found
+
+
 def _commit_versions(layout: FolderLayout, entries: list[dict]) -> None:
     # Publish a policy and its attached governance version in one head update.
     head = read_head(layout)
@@ -934,13 +1018,24 @@ def _commit_versions(layout: FolderLayout, entries: list[dict]) -> None:
     head["updated_at"] = entries[-1]["at"]
     log = _log_file(layout)
     offset = log.stat().st_size if log.exists() else 0
+    kept = policy_accepted.path(layout)
+    before = kept.read_bytes() if kept is not None and kept.exists() else None
     try:
         with log.open("a", encoding="utf-8") as f:
             for entry in entries:
                 f.write(json.dumps(entry) + "\n")
+        # The copy first: if the project's file can't follow, `policy restore` completes it.
+        folder, governance = (_content_of(layout, kind, head.get(kind)) for kind in KINDS)
+        if folder is not None:
+            policy_accepted.write(layout, head, folder, governance)
         _atomic_write(layout, _head_file(layout), json.dumps(head, indent=2).encode("utf-8"))
     except OSError:
-        if log.exists() and read_head(layout) != head:
+        if _project_head(layout) != head and kept is not None:
+            if before is not None:
+                policy_accepted.put(kept, before)
+            else:
+                kept.unlink(missing_ok=True)
+        if log.exists() and _project_head(layout) != head:
             with log.open("r+b") as f:
                 f.truncate(offset)
         raise
@@ -958,6 +1053,7 @@ def baseline(layout: FolderLayout, reviewer: str, reason: str) -> list[dict[str,
     if is_versioned(layout):
         raise ValueError("this folder already has an approved policy version; use `sandbox policy propose`")
     disk = folder_content(layout)
+    _refuse_foreign(layout)
     if not disk.get("governance", {}).get("money_floor", True):
         # ADR 0008: turning the money floor off needs a change approved by a
         # second reviewer; a one-person baseline must not adopt it.
@@ -974,6 +1070,100 @@ def baseline(layout: FolderLayout, reviewer: str, reason: str) -> list[dict[str,
     if gov is not None:
         entries.append(_accept(layout, GOVERNANCE, gov, by=reviewer, reason=reason, how="baseline"))
     return entries
+
+
+def foreign_changes(layout: FolderLayout) -> list[str]:
+    """What is looser on disk than what a person accepted."""
+    old = accepted_content(layout, FOLDER)
+    if old is None:
+        damaged = (policy_accepted.read(layout) or {}).get("damaged")
+        return ["the accepted copy is damaged"] if damaged else []
+    new = folder_content(layout)
+    found = loosened_fields(normalize_folder(old), new)
+    before = accepted_content(layout, GOVERNANCE)
+    after = read_governance(layout, new.get("semantic", {}).get("governance_policy", ""))
+    kept = {canonical(clause) for clause in (after or {}).get("clauses", [])}
+    if before and any(canonical(clause) not in kept for clause in before.get("clauses", [])):
+        found.append("governance clauses")
+    return found
+
+
+def _refuse_foreign(layout: FolderLayout) -> None:
+    if found := foreign_changes(layout):
+        way = ("If you want it, use `haltwire policy propose`" if is_versioned(layout)
+               else "Look at it with `haltwire policy accept`")
+        raise ValueError(f"policy.json was changed outside haltwire ({ascii(', '.join(found))[1:-1]}). {way}, or undo "
+                         "it with `haltwire policy restore`")
+
+
+def accept_file(layout: FolderLayout, by: str, reason: str, expected: str | None = None) -> str:
+    """A person read the changed policy.json of a folder without versions and agrees to it.
+
+    *expected* is the hash of what was shown to them."""
+    if is_versioned(layout):
+        raise ValueError("this folder has an approved version; use `haltwire policy propose`, so that a second "
+                         "reviewer agrees, or undo the change with `haltwire policy restore`")
+    try:
+        FolderPolicy.model_validate_json(layout.policy_file.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("policy.json can't be read; `haltwire policy restore` brings the accepted one back") from exc
+    content = folder_content(layout)
+    governance = read_governance(layout, content.get("semantic", {}).get("governance_policy", ""))
+    if expected is not None and expected != sha256_of({"folder": content, "governance": governance}):
+        raise ValueError("policy.json changed while you were looking at it. Nothing was accepted")
+    if not content.get("governance", {}).get("money_floor", True):
+        raise ValueError("governance.money_floor: false needs a second reviewer: `haltwire policy baseline` without "
+                         "it, then `haltwire policy propose`")
+    old = accepted_content(layout, FOLDER)
+    policy_accepted.write(layout, {}, content, governance)
+    sha = sha256_of(content)
+    audit(layout, {"event": "policy_changed_unversioned", "from": short(sha256_of(old)), "to": short(sha),
+                   "by": by, "reason": reason})
+    return short(sha)
+
+
+def repair_copy(layout: FolderLayout, by: str, head: dict[str, Any]) -> str:
+    """The accepted copy is damaged, and a person looked at *head*, the approved version in the project."""
+    folder = load_object(layout, head[FOLDER])
+    governance = load_object(layout, head[GOVERNANCE]) if head.get(GOVERNANCE) else None
+    if folder is None or (head.get(GOVERNANCE) and governance is None):
+        raise ValueError("the approved version in .sandbox/policy_history is damaged too. Start again with "
+                         "`haltwire init --replace-policy`")
+    policy_accepted.write(layout, head, folder, governance)
+    audit(layout, {"event": "policy_copy_repaired", "by": by, "version": short(head[FOLDER])})
+    return short(head[FOLDER])
+
+
+def restore(layout: FolderLayout, by: str) -> list[str]:
+    """Write the project's files again from the accepted copy. Returns the changed ones."""
+    kept = policy_accepted.read(layout)
+    if kept is None:
+        raise ValueError("there is no accepted copy of this policy yet")
+    if kept.get("damaged"):
+        raise ValueError(f"the accepted copy {policy_accepted.path(layout)} is damaged. Repair it with "
+                         "`haltwire policy accept`")
+    changed = []
+    if folder_content(layout) != normalize_folder(kept["folder"]) or not layout.policy_file.exists():
+        save_policy(FolderPolicy.model_validate(kept["folder"]), layout.policy_file)
+        changed.append("policy.json")
+    ref = kept["folder"].get("semantic", {}).get("governance_policy", "")
+    if ref and kept["governance"] is not None and read_governance(layout, ref) != kept["governance"]:
+        target = governance_path(layout, ref)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(kept["governance"], indent=2, ensure_ascii=False), encoding="utf-8")
+        changed.append(ref)
+    project = _project_head(layout)
+    if {k: project[k] for k in KINDS if project.get(k)} != kept["head"]:
+        for kind in kept["head"]:
+            store(layout, kept[kind])
+        if kept["head"]:
+            _atomic_write(layout, _head_file(layout), json.dumps(read_head(layout), indent=2).encode("utf-8"))
+        else:
+            _head_file(layout).unlink(missing_ok=True)
+        changed.append("policy_history/head.json")
+    audit(layout, {"event": "policy_restored", "by": by, "files": changed,
+                   "version": short(sha256_of(kept["folder"]))})
+    return changed
 
 
 def replace(layout: FolderLayout, new_policy: FolderPolicy, reviewer: str, reason: str) -> dict[str, Any]:
@@ -1018,16 +1208,21 @@ def apply_edit(layout: FolderLayout, new_policy: FolderPolicy, actor: str, reaso
     new_policy._inject_protections()
     new = new_policy.model_dump()
     if not is_versioned(layout):
+        # The caller started from the file: what somebody else loosened there must not come along.
+        _refuse_foreign(layout)
         old_sha = sha256_of(folder_content(layout))
         save_policy(new_policy, layout.policy_file)
+        policy_accepted.write(layout, {}, new, read_governance(
+            layout, new.get("semantic", {}).get("governance_policy", "")))
         audit(layout, {"event": "policy_changed_unversioned", "from": short(old_sha),
                        "to": short(sha256_of(new)), "by": actor, "reason": reason})
         return {"status": "applied_unversioned", "version": short(sha256_of(new))}
     head = read_head(layout)
-    approved = load_object(layout, head[FOLDER]) or {}
+    approved = accepted_content(layout, FOLDER) or {}
     if canonical(new) == canonical(approved):
         save_policy(new_policy, layout.policy_file)
         return {"status": "unchanged", "version": short(head[FOLDER])}
+    _refuse_foreign(layout)
     if approved and only_tightens(approved, new):
         save_policy(new_policy, layout.policy_file)
         entry = _accept(layout, FOLDER, new, by=actor, reason=reason, how="tightening")
@@ -1148,8 +1343,7 @@ def list_changes(layout: FolderLayout, status: str | None = None) -> list[dict[s
 
 
 def _approved_content(layout: FolderLayout, kind: str) -> dict[str, Any] | None:
-    sha = read_head(layout).get(kind)
-    return load_object(layout, sha) if sha else None
+    return accepted_content(layout, kind) if read_head(layout).get(kind) else None
 
 
 def _approved_governance_ref(layout: FolderLayout) -> str:
@@ -1176,7 +1370,7 @@ def propose(layout: FolderLayout, kind: str, content: dict[str, Any], proposer: 
         try:
             _pol, _ = enforced_policy(layout)
         except Exception:  # noqa: BLE001 - fall back to file on disk
-            _pol = load_policy(layout.policy_file)
+            _pol = policy_in_force(layout)
         if getattr(getattr(_pol, "keys", None), "enrol", "first_use") == "explicit":
             raise keyhome.NotEnrolledError(
                 f"proposer {proposer!r} is not enrolled; "
@@ -1185,7 +1379,7 @@ def propose(layout: FolderLayout, kind: str, content: dict[str, Any], proposer: 
     content = normalize_folder(content) if kind == FOLDER else normalize_governance(content)
     head = read_head(layout)
     base = head.get(kind)
-    old = load_object(layout, base) if base else (
+    old = accepted_content(layout, kind) if base else (
         folder_content(layout) if kind == FOLDER else read_governance(layout, _approved_governance_ref(layout)))
     if old is not None and canonical(old) == canonical(content):
         raise ValueError("the proposed version is identical to the approved one")

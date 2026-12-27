@@ -804,6 +804,10 @@ class TestUpgradeWithoutDrift:
         policy.native_prompt = None
         save_policy(policy, layout.policy_file)
 
+        # Such a folder has no copy of its policy outside the project yet.
+        from sandbox.connector import policy_accepted
+        policy_accepted.forget(layout)
+
         return approved
 
     def test_upgrade_no_drift_state_approved(self, layout):

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.connector.layout import FolderLayout, resolve_cwd
-from sandbox.connector.policy import HOOK_WAIT_CAP, FolderPolicy, load_policy
+from sandbox.connector.policy import HOOK_WAIT_CAP, FolderPolicy
 from sandbox.connector.queue import EscalationQueue
 
 _SHELL_TOOLS = {"Bash", "PowerShell"}
@@ -314,7 +314,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     from sandbox.connector.classify import classify
     from sandbox.connector.identity import from_payload
     from sandbox.connector.memory import NEVER_REMEMBER, DecisionMemory
-    from sandbox.connector.policy_versions import enforced_policy
+    from sandbox.connector.policy_versions import enforced_policy, under_change_control
     from sandbox.connector.risk import assess
 
     if layout.pin:
@@ -395,7 +395,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
     # ADR 0009: `shell.allow_runners` is honoured only in the approved version of a versioned
     # folder (state approved, or drift where meet() already kept the common entries). An
     # unversioned, unknown or unreadable policy opts nothing in.
-    if policy_info.get("state") not in ("approved", "drift"):
+    if policy_info.get("state") not in ("approved", "drift") or not under_change_control(policy_info):
         policy.shell.allow_runners = []
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
@@ -2056,10 +2056,12 @@ def _try_native_prompt(
         managed = False  # sync module not available; not a managed workspace
     except Exception:  # noqa: BLE001 - can't tell: treat as managed, so keep the hold
         managed = True
+    from sandbox.connector.policy_versions import under_change_control
+
     ok, _why = may_ask(
         policy=policy,
         # Anything but a known unversioned folder counts as versioned.
-        versioned=policy_info.get("state") != "unversioned",
+        versioned=under_change_control(policy_info),
         managed=managed,
         payload=payload,
         reason_code=result.reason_code,
@@ -2269,7 +2271,9 @@ def session_start_context(layout: FolderLayout, session_id: str | None = None) -
 
     if not layout.external:
         ensure_runtime_excludes(layout, session_id=session_id)
-    policy = load_policy(layout.policy_file)
+    from sandbox.connector.policy_versions import enforced_policy
+
+    policy = enforced_policy(layout)[0]
     t = policy.triggers
     tools = (
         "No sandbox MCP tools are set up in this project. If a call needs approval, just make it: "
