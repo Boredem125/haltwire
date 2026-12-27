@@ -1,6 +1,6 @@
 # haltwire guide
 
-Everything in detail. New here? Start with the [README](../README.md).
+Everything in detail. New here? Start with the [README](../README.md). Looking for a command? See [all commands](COMMANDS.md).
 
 <details>
 <summary>Contents</summary>
@@ -12,7 +12,7 @@ Everything in detail. New here? Start with the [README](../README.md).
 - [Try it: a 2-minute demo](#try-it-a-2-minute-demo)
 - [What it stops](#what-it-stops)
 - [The dashboard](#the-dashboard)
-- [Policy templates](#policy-templates)
+- [Policy templates](#policy-templates) and [every setting](POLICY.md)
 - [Block tools](#block-tools)
 - [Change the policy by hand](#change-the-policy-by-hand)
 - [Block files from being read](#block-files-from-being-read)
@@ -22,6 +22,9 @@ Everything in detail. New here? Start with the [README](../README.md).
 - [What haltwire signs](#what-haltwire-signs)
 - [Frozen? Unfreeze](#frozen-unfreeze)
 - [Codex](#codex)
+- [One installation for all projects](#one-installation-for-all-projects)
+- [Repair](#repair)
+- [Badge in Claude Code](#badge-in-claude-code)
 - [Move a project to the machine-wide hook](#move-a-project-to-the-machine-wide-hook)
 - [Check protection](#check-protection)
 - [Useful commands](#useful-commands)
@@ -86,6 +89,8 @@ Start the agent *after* `init`, so it loads the hooks. Then use it as usual. In 
 If `haltwire` is not found, open a new terminal (or run `uv tool update-shell` once). `npx haltwire watch` works too.
 
 ## Update
+
+**New in 0.2.0:** [one installation for all projects](#one-installation-for-all-projects), a [repair script](#repair), a [badge in Claude Code](#badge-in-claude-code), `haltwire watch --all` for the questions of every project, a click on a pop-up opens the question, and a loosened `policy.json` [no longer counts until you agree](#change-the-policy-by-hand).
 
 **New in 0.1.12:** [`haltwire doctor`](#check-protection) shows which of your agents are protected. **0.1.11:** fixes for the audit log, approvals and settings files (see below). **0.1.10:** [block files from being read](#block-files-from-being-read). **0.1.9:** [policy templates](#policy-templates), so everyday commands no longer ask. **0.1.8:** [Codex](#codex). **0.1.7:** [pop-ups](#pop-up-notifications) and [answers in the Claude window](#approve-in-the-claude-window).
 
@@ -185,7 +190,7 @@ Automatic storage counts each stored copy once per project. The limits are 100 M
 
 - **Reading a real `.env` or key file** inside the project is allowed unless you [block it](#block-files-from-being-read), so the agent and its AI provider can see it. Sending it out with a command is held.
 - **Code in your tests.** After your yes, the agent can change a test and run it again in that session.
-- **Other folders.** An agent started in a folder without `init` is not checked.
+- **Other folders.** An agent started in a folder without `init` is not checked, unless you use [one installation for all projects](#one-installation-for-all-projects).
 - **Programs that are already running:** text an agent types into them is not checked.
 
 ## The dashboard
@@ -240,6 +245,8 @@ haltwire policy templates
   over. It is refused when the folder has a second reviewer.
 
 Folders set up before 0.1.9 keep their policy and ask more often until you switch.
+
+To change single rules, see [Set the rules](POLICY.md): common changes, who has to agree, and every setting.
 
 ## Block tools
 
@@ -373,17 +380,88 @@ Only a reviewer with a pinned signing key can unfreeze. That key lives outside t
 Run `haltwire init` in your project, then connect Codex in one of two ways:
 
 ```bash
-haltwire init --codex-machine   # once, as administrator (sudo): every haltwire project
+haltwire init --global          # once, as administrator (sudo): every project, Claude Code too
 haltwire init --codex-hooks     # this project only
 ```
 
 With `--codex-hooks`, Codex ignores haltwire without a warning until you trust
-the project and then the hook (`/hooks` in Codex). `--codex-machine` needs no
+the project and then the hook (`/hooks` in Codex). `--global` needs no
 trust step. `haltwire status .` shows which one is active.
 
 Holds for Codex are answered in `haltwire watch`. Before you remove haltwire,
-run `haltwire uninstall --codex-machine` as administrator: Codex stops every
+run `haltwire uninstall --global` as administrator: Codex stops every
 tool call when the hook can't start. Details and limits: [docs/CODEX.md](CODEX.md).
+
+## One installation for all projects
+
+`haltwire init --global`, run once as administrator (macOS and Linux: with `sudo`), installs one hook for Claude Code and Codex on the whole computer.
+
+| | Per project (`init`) | Whole computer (`init --global`) |
+|---|---|---|
+| Who can remove it | you, or a program that runs as you | only an administrator |
+| A folder you never set up | not checked | checked with the rules of the template `solo` |
+| Codex | needs `--codex-hooks` and a trust step | included, no trust step |
+| Python | your own | its own copy in a protected folder |
+
+`haltwire init` in a project is still worth it: it adds the bait files and lets you choose the rules. Run it without administrator rights. A project that already contains haltwire data from somebody else, for example after `git clone`, is refused until you have looked at it with `haltwire init`.
+
+On macOS and Linux `sudo` often doesn't find haltwire. This works: `sudo "$(command -v haltwire)" init --global`. To see that everything is in order:
+
+```bash
+haltwire doctor --live
+```
+
+The files are in `C:\Program Files\haltwire`, `/Library/Application Support/haltwire` (macOS) or `/opt/haltwire` (Linux). To update, run `haltwire init --global` again with the new version; the previous one stays there for a [repair](#repair).
+
+If your Python comes from the Microsoft Store, Windows hides its files from other programs. haltwire notices that and moves its own files to the normal place the next time you run a command. If it can't, it says so and tells you what to do.
+
+## Repair
+
+haltwire is built to fail closed: if the hook is damaged, agents are stopped, not let through. You then see a message like this in every session, and `haltwire status` says `not covered`:
+
+```text
+haltwire failed. Ask an administrator to run ...repair.ps1 repair.
+```
+
+**Machine-wide hook.** Open a terminal as administrator and run the repair script. It works even if Python or haltwire itself is broken.
+
+```powershell
+# Windows
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\haltwire\repair.ps1" repair
+```
+
+```bash
+# macOS
+sudo /bin/sh "/Library/Application Support/haltwire/repair.sh" repair
+# Linux
+sudo /bin/sh /opt/haltwire/repair.sh repair
+```
+
+It restores a damaged launcher and goes back to the previous version if there is one. Then start a new agent session and let it read a file. Your projects, rules and logs are not touched.
+
+**Still blocked?** Use the same command with `uninstall` instead of `repair`. It removes the machine-wide hook without needing haltwire, and asks before it does. After that the agents run **without protection** until you install it again.
+
+**Project hook.** Run `haltwire init` in the folder again. It rewrites the hook and keeps your rules and the log.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | refused, nothing was changed |
+| 2 | wrong arguments |
+| 3 | something was changed, but you still have to do what the message says |
+
+## Badge in Claude Code
+
+`haltwire badge on` shows haltwire's state at the bottom of Claude Code. It needs the [machine-wide hook](#one-installation-for-all-projects), but no administrator rights.
+
+| You see | Meaning |
+|---|---|
+| `[FLINCH solo] 0 pending · 0 blocked` | protected with the template `solo`. The numbers are open questions, and refusals in this session |
+| `... WAITING` | a question is waiting for you in `haltwire watch` |
+| `[FLINCH FROZEN]` | the project is [frozen](#frozen-unfreeze) |
+| `[FLINCH ?]` | the state is not known. Run `haltwire doctor` |
+
+No badge at all? Then haltwire was removed, the badge is off, or the project has a status line of its own. If you already have another status line, haltwire leaves it alone and shows you how to combine the two.
 
 ## Move a project to the machine-wide hook
 
@@ -442,7 +520,7 @@ haltwire restore <file> .  # put a file back
 haltwire doctor .          # check the hooks are wired correctly
 ```
 
-The CLI is also installed as `sandbox`. Both names run the same commands.
+All commands with a short explanation: [COMMANDS.md](COMMANDS.md). The CLI is also installed as `sandbox`. Both names run the same commands.
 
 To send alerts to Slack, Teams or Google Chat, set `SANDBOX_ALERT_WEBHOOK` to the incoming-webhook URL. Google Chat webhooks get a formatted card.
 

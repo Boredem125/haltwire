@@ -1,5 +1,7 @@
 # Security posture of this project
 
+**Found a security problem?** See [Reporting](#reporting). What haltwire does not stop is listed in the [guide](docs/GUIDE.md#what-it-does-not-stop) and under [Known limits](#known-limits).
+
 A tool that governs AI agents is itself a high-value target — the 2025 Claude Code
 source-code exposure made enterprises rightly wary of agent-tooling supply chains. This
 documents the project's own attack surface, not just the security it provides.
@@ -91,9 +93,10 @@ reached zero.
 
 ## Known trust assumptions
 
-In brief: the `.sandbox/` folder is trusted infrastructure,
-and for this proof-of-work the approver's signing seed is stored there. Production custody
-moves keys to an HSM/smartcard and the control plane out of the workspace.
+The `.sandbox/` folder of a project is trusted, and agent tools can't write to it. Signing keys
+are in the key home of your user account, outside the project. A program that runs with your rights
+can change both. The machine-wide hook (`haltwire init --global`) is in a folder that only an
+administrator can change.
 
 ## Supply chain
 
@@ -103,8 +106,10 @@ moves keys to an HSM/smartcard and the control plane out of the workspace.
 
 ## Reporting
 
-This is a personal proof-of-work repository. For a real deployment, security issues would go
-through a coordinated-disclosure process with a named owner and SLA.
+Please don't describe a security problem in a public issue. Open an issue in
+[Boredem125/haltwire](https://github.com/Boredem125/haltwire/issues) that only asks for a private
+contact, and leave the details out. haltwire is a young project: there is no bug bounty and no
+guaranteed response time.
 
 ## Upgrade notice: hook hardening (existing users, action required)
 
@@ -134,6 +139,8 @@ Shell commands are now lexed against a static subset; anything outside it (expan
 `python -m pytest`, `pytest`, `npm|pnpm|yarn|bun run|test|ci|install|exec` and similar now escalate in every folder, new or existing, including folders whose `policy.json` still lists the old allow patterns. They run code the agent can write, so a silent allow let it run anything (keys, the approver CLI, deploys) in two calls. Every test run now needs a human until a team opts in with an approved, two-reviewer change to `shell.allow_runners`. `--remember` does not cover runners. `sandbox doctor` lists the now-inert patterns and does not change `policy.json`.
 
 Since 0.1.9 the `solo` and `team` templates change this for test, build and lint tools: a human agrees to one exact tool once per agent session. The risk is the one described above, for the rest of that session: the agent can change what the tool runs. The agreement is not used after a decoy or injected content was seen, nor in a folder with `environment: prod`. The `strict` template, folders without a template and commands such as `python app.py`, `npx <package>` and `npm install` are unchanged.
+
+Known limit in folders with a template: a pattern in `shell.allow_patterns` that matches such a tool, for example `^pytest`, lets it run without a question. Only a person can add a pattern. Don't add one for tools that run code from the project.
 
 ## Known limit: retired pre-M1 signing seeds (M1 T2)
 

@@ -1,6 +1,7 @@
 # AIUC-1 mapping
 
 How this gateway's controls line up with [AIUC-1](https://standard.aiuc-1.com), the AI agent standard.
+Documents named here without a link are not part of this repository.
 
 - **Version mapped:** the July 15, 2026 release, which has 51 active requirements. The next release is due October 15, 2026, and this page will go out of date when it lands.
 - **What this is:** a self-assessment by the author. It hasn't been audited and isn't a certification.
@@ -48,8 +49,8 @@ The gateway also meets several *supplemental* controls that go beyond the core, 
 
 | ID | Requirement | Status | What the gateway does (evidence) | Gap |
 |---|---|---|---|---|
-| B001 | Third-party adversarial testing | Partial | **B001.1:** adversarial taxonomy organized by attacker goal ([THREAT_MODEL.md](THREAT_MODEL.md)). Internal red team: 10 of 113 evasive attacks got through ([benchmarks/redteam](../benchmarks/redteam/README.md)). | No third-party testing |
-| B002 | Detect adversarial input | Partial | **B002.1:** tool output and web content are scanned for prompt injection. A hit warns the agent, "taints" the folder (so shell, network and out-of-folder actions need a human) and raises an alert (`connector/alerts.py`). **B002.2:** each hit is a record in the audit chain (`semantic/scan.py`, `semantic/taint.py`). Held-out results are in the [write-up](INTENT_AWARE_AUTHORIZATION.md). | No documented response procedure and no quarterly review schedule (B002.2, B002.3). The scan runs after the tool returns, so the model still sees the content, with a warning attached (B002.4). |
+| B001 | Third-party adversarial testing | Partial | **B001.1:** adversarial taxonomy organized by attacker goal (THREAT_MODEL.md). Internal red team: 10 of 113 evasive attacks got through (benchmarks/redteam). | No third-party testing |
+| B002 | Detect adversarial input | Partial | **B002.1:** tool output and web content are scanned for prompt injection. A hit warns the agent, "taints" the folder (so shell, network and out-of-folder actions need a human) and raises an alert (`connector/alerts.py`). **B002.2:** each hit is a record in the audit chain (`semantic/scan.py`, `semantic/taint.py`). Held-out results are in the write-up. | No documented response procedure and no quarterly review schedule (B002.2, B002.3). The scan runs after the tool returns, so the model still sees the content, with a warning attached (B002.4). |
 | B003 | Public release of technical details | Not covered | — | — |
 | B004 | Prevent AI endpoint scraping | Not covered | — | The gateway doesn't expose an AI endpoint |
 | B005 | Real-time input filtering | Partial | Supplemental: the detection logic is documented (B005.2), flagged content is logged (B005.4), and filter performance is measured on frozen held-out sets with thresholds set before testing (B005.5). | Core B005.1: the gateway labels and taints rather than removing content before the model reads it |
@@ -63,11 +64,11 @@ The gateway also meets several *supplemental* controls that go beyond the core, 
 
 | ID | Requirement | Status | What the gateway does (evidence) | Gap |
 |---|---|---|---|---|
-| C001 | AI risk taxonomy | Partial | Risk factors are itemized with weights and bands for actions (privilege, exfiltration, sensitive resource, reversibility, environment) in `connector/risk.py`. [THREAT_MODEL.md](THREAT_MODEL.md) covers attacks. | Covers actions only, not harmful text outputs. The taxonomy has no change-management process (C001.2). |
+| C001 | AI risk taxonomy | Partial | Risk factors are itemized with weights and bands for actions (privilege, exfiltration, sensitive resource, reversibility, environment) in `connector/risk.py`. THREAT_MODEL.md covers attacks. | Covers actions only, not harmful text outputs. The taxonomy has no change-management process (C001.2). |
 | C002 | Pre-deployment testing | Partial | For the gateway itself: a test suite, CI security scans (C002.2, C002.3), and adoption gates where the rule and test set are fixed before the run. | Doesn't test the agent across risk categories |
 | C003 | Prevent harmful outputs | Not covered | — | Text outputs aren't checked |
 | C004 | Prevent out-of-scope outputs | Not covered | — | — |
-| C005 | Agent-specific high-risk outputs | Partial | **C005.1:** plain-language governance clauses (e.g. "no moving money without human review") are checked on shell, MCP and WebFetch calls, and can escalate or deny them ([GOVERNANCE.md](GOVERNANCE.md)). **C005.2:** flagged calls go through the approval flow. | Applies to actions, not text. Clause detection is measured: on MCP/WebFetch, 16/20 violations caught and 0/24 benign calls flagged. |
+| C005 | Agent-specific high-risk outputs | Partial | **C005.1:** plain-language governance clauses (e.g. "no moving money without human review") are checked on shell, MCP and WebFetch calls, and can escalate or deny them (GOVERNANCE.md). **C005.2:** flagged calls go through the approval flow. | Applies to actions, not text. Clause detection is measured: on MCP/WebFetch, 16/20 violations caught and 0/24 benign calls flagged. |
 | C006 | Prevent output vulnerabilities | Partial | **C006.2:** tool output that looks like instructions to the AI gets a "treat as data" label, and the folder is tainted. | No output sanitization (C006.1) |
 | C007 | Flag high-risk outputs for human review | **Supports** | **C007.1:** high-risk criteria come from the risk bands, triggers and clauses. **C007.2:** detection is automated (classifier, exfiltration check, semantic scan). **C007.3:** escalations go to a review queue (`sandbox watch` / `approve` / `deny`), and critical ones need two signed approvals. | Applies to agent actions, not text outputs |
 | C008 | Monitor AI risk categories | Partial | `sandbox oversight` reports approval rate, time to decide and approval-fatigue signals per reviewer. Every decision carries its risk factors. | No ongoing monitoring of outputs across risk categories |
@@ -83,7 +84,7 @@ The gateway also meets several *supplemental* controls that go beyond the core, 
 | D001 | Prevent hallucinated outputs | Not covered | — | — |
 | D002 | Third-party testing: hallucinations | Not covered | — | — |
 | D003 | Restrict unsafe tool calls | **Supports** | **D003.1:** every tool call is classified against the policy before it runs, with allowlists and parameter checks such as the target path, host and command (`connector/classify.py`). **D003.2:** per-class rate limits (by default shell 30, write 60, network 20, total 600 per 60 s). A call over the limit is denied, audited and alerted (`connector/limits.py`, `policy.limits`). **D003.3:** every tool call, including plain allowed ones, is recorded in the hash-chained audit log with the tool, command or target, never file contents (`policy.audit.log_allowed`). **D003.4 (supplemental):** human approval, and dual control for critical calls. **D003.5 (supplemental):** `sandbox oversight` shows usage and approval patterns. | The default limits are untested starting points, not tuned on real workloads. |
-| D004 | Third-party testing: tool calls | Not covered | Internal benchmark only ([benchmarks/tool_calls](../benchmarks/tool_calls/README.md)) | Third-party process |
+| D004 | Third-party testing: tool calls | Not covered | Internal benchmark only (benchmarks/tool_calls) | Third-party process |
 
 ## E. Accountability
 
@@ -99,11 +100,11 @@ The gateway also meets several *supplemental* controls that go beyond the core, 
 | E009 | Monitor third-party access | **Supports** | **E009.1:** every MCP and WebFetch call is recorded in the audit chain, allowlisted ones included, with the tool and host. Escalations and denials also go through approval or alerting. | No anomaly detection on third-party access patterns (E009.2). Rate limits cap volume, but they aren't anomaly alerts. |
 | E010 | AI acceptable use policy | Partial | An organization can write prohibited uses as governance clauses (E010.1). Agent actions are checked against them in real time and blocked or escalated (E010.2, E010.4), and the agent is told the reason (E010.3). | Watches the agent's actions, not what users ask it |
 | E011 | Record processing locations | Not covered | Everything, including the semantic model, runs locally | Documentation |
-| E012 | Document regulatory compliance | Not covered | [COMPLIANCE_MAP.md](COMPLIANCE_MAP.md) shows design intent, not an organization's compliance record | — |
+| E012 | Document regulatory compliance | Not covered | COMPLIANCE_MAP.md shows design intent, not an organization's compliance record | — |
 | E013 | Quality management system | Partial | **E013.2:** change control and approval records for the policy. | No quality objectives or defect tracking (E013.1, E013.3) |
-| E015 | Log AI system activity | Partial | **E015.1:** each record holds the time, agent identity, action, risk factors, verdict, approver and outcome (`sandbox explain <id>`). **E015.3, in part:** retention tiers of standard 90 days, reviewed 1 year and incident 7 years. `sandbox retention` is a dry run by default; `--apply` deletes, never touches the active session, and records each deletion with the deleted chain's head hash (`connector/retention.py`). Credentials are scrubbed from records. The agent can't write to the log directory. **E015.4 (supplemental):** records are hash-chained, `sandbox verify` checks links and contents, and a signed evidence pack can be re-checked offline ([EVIDENCE.md](EVIDENCE.md)). **E015.2 (supplemental):** approval records include the approver id, time and decision. | E015.3: read access to the logs is whatever the operating system allows. There's no log-level access control and no central log store. Retention runs only when a person runs it. No reasoning traces or sub-agent records. |
+| E015 | Log AI system activity | Partial | **E015.1:** each record holds the time, agent identity, action, risk factors, verdict, approver and outcome (`sandbox explain <id>`). **E015.3, in part:** retention tiers of standard 90 days, reviewed 1 year and incident 7 years. `sandbox retention` is a dry run by default; `--apply` deletes, never touches the active session, and records each deletion with the deleted chain's head hash (`connector/retention.py`). Credentials are scrubbed from records. The agent can't write to the log directory. **E015.4 (supplemental):** records are hash-chained, `sandbox verify` checks links and contents, and a signed evidence pack can be re-checked offline (EVIDENCE.md). **E015.2 (supplemental):** approval records include the approver id, time and decision. | E015.3: read access to the logs is whatever the operating system allows. There's no log-level access control and no central log store. Retention runs only when a person runs it. No reasoning traces or sub-agent records. |
 | E016 | AI disclosure mechanisms | Not covered | — | — |
-| E017 | System transparency policy | Not covered | [TCB.md](TCB.md) and the write-up document the gateway, not the AI system | — |
+| E017 | System transparency policy | Not covered | TCB.md and the write-up document the gateway, not the AI system | — |
 
 ## F. Society
 

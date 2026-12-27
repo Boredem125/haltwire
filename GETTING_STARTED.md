@@ -1,6 +1,6 @@
 # Getting Started
 
-How to run haltwire from its source code. To just use it, follow the [README](README.md): `npx haltwire init` is all you need.
+How to run haltwire from its source code. To just use it, follow the [README](README.md): `npx haltwire init` is all you need. Every command is explained in [docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## What you need first
 
@@ -115,11 +115,12 @@ sandbox uninstall .       # remove the connector (your code is untouched)
 
 ## Tuning what needs approval
 
-Edit `.sandbox/policy.json`, or use the CLI:
+Use the CLI or edit `.sandbox/policy.json`. A looser rule needs a second reviewer, unless you ran
+`sandbox init --no-versioning`. All settings: [docs/POLICY.md](docs/POLICY.md).
 
 ```bash
 # let a specific command run without asking
-sandbox policy allow-shell "^docker (ps|logs)\b" .
+sandbox policy allow-shell "^docker compose ps$" .
 
 # allow a website for fetches
 sandbox policy allow-host api.github.com .

@@ -19,17 +19,21 @@ Then choose one way to connect Codex.
 
 In a terminal opened as administrator (Linux and macOS: with `sudo`):
 
-    haltwire init --codex-machine
+    haltwire init --global
 
-Codex treats hooks in its system folder as managed, so there is no trust step.
-The hook acts only in folders where you ran `haltwire init`.
+This covers Claude Code too. Add `--only codex` to leave Claude Code alone. Codex treats hooks in its system folder as managed, so there is no trust step.
+Folders where you never ran `haltwire init` are checked with the `solo` rules.
 
 - The files can be changed by administrators only:
   `C:\ProgramData\OpenAI\Codex\` or `/etc/codex/`.
-- The hook starts the haltwire installed for your user. On a computer that
-  several people share, use option B.
+- haltwire runs from its own copy in a protected folder, for every user of the
+  computer.
 - If haltwire can't start, Codex stops every tool call, in every folder. So
-  remove the hook before you remove haltwire.
+  remove the hook before you remove haltwire. Is it damaged? See
+  [Repair](GUIDE.md#repair).
+
+Versions 0.1.8 to 0.1.12 used `haltwire init --codex-machine`. That hook keeps
+working. `haltwire init --global` replaces it.
 
 ### B. One project
 
@@ -93,7 +97,7 @@ If the path has spaces and the drive has no short names, `init` says so.
 
 ## Remove
 
-    haltwire uninstall --codex-machine    # as administrator
+    haltwire uninstall --global --only codex    # as administrator
     haltwire uninstall .                  # a project, including its Codex hook
 
 Other hooks in the same files are kept.
