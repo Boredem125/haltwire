@@ -173,6 +173,17 @@ def test_only_doctor_runs_the_complete_check(place, monkeypatch):
     assert "damaged file" in report["coverage"]["agents"]["claude"]["sentence"]
 
 
+def test_a_damaged_launcher_is_not_covered_and_the_repair_is_named(place):
+    """It refuses every call. `init --global` can't replace it, only the repair script can."""
+    place.machine()
+    place.folder()
+    next(rt.home().rglob("launcher.py")).write_text("this is not python")
+    texts = [sentences(place.run("status", ".", code=0)), sentences(place.run("doctor", "."))]
+    assert texts[0] == texts[1] and len(texts[0]) == 2
+    for text in texts[0]:
+        assert "not covered" in text and f"{rt.home() / rt.REPAIR} repair" in text and "--global" not in text
+
+
 def test_the_old_codex_hook_is_unknown_and_not_run_when_another_install_owns_it(place):
     place.old_hook(place.other_install())
     place.folder()

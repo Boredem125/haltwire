@@ -535,7 +535,12 @@ def test_a_killed_repair_leaves_working_hooks_and_can_be_repeated(ps):
     with Held(ps.codex):  # the script waits here, between the two hook files
         run = start_hidden(ps.command("repair"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env())
         end = time.monotonic() + 60
-        while ps.claude.read_bytes() == before and time.monotonic() < end:
+        while time.monotonic() < end:
+            try:
+                if ps.claude.read_bytes() != before:
+                    break
+            except PermissionError:  # Windows: it is being replaced at this moment
+                pass
             time.sleep(0.02)
         run.kill()
         run.wait()
@@ -713,7 +718,7 @@ def test_uninstall_removes_our_files_and_nothing_else(box):
     assert (done.returncode, done.stderr) == (0, ""), done.stdout
     assert "Every project of every user loses its protection" in done.stdout
     assert "haltwire is removed. Next:" in done.stdout
-    assert done.stdout.index("Open Claude Code and Codex sessions may stop") < done.stdout.index("Removed ")
+    assert done.stdout.index("Open Claude Code and Codex sessions may go on without protection") < done.stdout.index("Removed ")
     assert "`claude --resume`" in done.stdout
     assert box.files() == {"haltwire-test-folder": b"trust-me",
                            **{str(p.relative_to(box.top)): d for p, d in org.items()}}

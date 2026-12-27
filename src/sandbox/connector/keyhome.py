@@ -313,7 +313,8 @@ _ROOTS_TTL = 2.0  # seconds: a long-lived server notices a changed key home or l
 
 
 def protected_roots() -> list[list[str]]:
-    """Component lists of the key home as spelled and as the OS resolves it."""
+    """Component lists of the key home as spelled and as the OS resolves it, and of its private
+    copies for the Python of the Microsoft Store."""
     root = key_home_root()
     if root is None:
         return []
@@ -335,7 +336,9 @@ def _roots_uncached(root: Path) -> list[list[str]]:
             forms.append(real)
     except (OSError, ValueError):
         pass
-    return forms
+    from sandbox.connector import store_python
+
+    return forms + [_comps(str(copy)) for copy in store_python.private_homes(root)]
 
 
 def warm(base: str) -> None:

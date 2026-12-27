@@ -139,6 +139,20 @@ def test_verify_reads_what_the_quick_check_skips(tree, monkeypatch):
     assert state.verify("codex") == [f"damaged {runtime() / 'launcher.saved'}"]
 
 
+@pytest.mark.parametrize("marker", [True, False], ids=["checksum", "from before the checksum"])
+def test_the_quick_check_sees_a_damaged_launcher(tree, marker):
+    """Every call is refused then, so `status` must not say "covered"."""
+    install()
+    if not marker:
+        (runtime() / "launcher.sha256").unlink()
+    assert state.claude() == state.codex() == "locked"
+    file = runtime() / "launcher.py"
+    file.write_text("this is not python")
+    for agent in ("claude", "codex"):
+        assert state.look(agent) == ("unlocked", None, f"damaged {file}")
+        assert state.verify(agent) == [f"damaged {file}"]
+
+
 def test_release_is_compiled(tree):
     install()
     folder = rt.launcher.active(runtime()) / "sandbox/connector/__pycache__"

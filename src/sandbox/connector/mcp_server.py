@@ -278,6 +278,9 @@ def _verify_origin() -> None:
 
 def main() -> int:
     _verify_origin()
+    from sandbox.connector import store_python
+
+    store_python.settle()
     root = None
     argv = sys.argv[1:]
     if "--root" in argv:

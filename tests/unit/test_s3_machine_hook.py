@@ -80,8 +80,10 @@ def test_launch_follows_project_dir(root):
 
 def test_missing_launch_refused(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
-    with pytest.raises(workspace.WorkspaceError, match="CLAUDE_PROJECT_DIR"):
-        decide("claude", event(tmp_path, "SessionStart"))
+    said = decide("claude", event(tmp_path, "SessionStart"))["hookSpecificOutput"]["additionalContext"]
+    assert "CLAUDE_PROJECT_DIR" in said
+    refused = decide("claude", event(tmp_path))["hookSpecificOutput"]
+    assert refused["permissionDecision"] == "deny" and "CLAUDE_PROJECT_DIR" in refused["permissionDecisionReason"]
     assert not (keyhome.key_home_root() / "sessions").exists()
 
 
@@ -119,8 +121,10 @@ def test_newer_format_no_writes(root):
     home = keyhome.key_home_root()
     marker = home / "data-format"
     marker.write_text(str(machine_hook.DATA_FORMAT + 1))
-    with pytest.raises(workspace.WorkspaceError, match="newer"):
-        decide("claude", event(root, "SessionStart"))
+    said = decide("claude", event(root, "SessionStart"))["hookSpecificOutput"]["additionalContext"]
+    assert "newer" in said
+    refused = decide("claude", event(root))["hookSpecificOutput"]
+    assert refused["permissionDecision"] == "deny" and "newer" in refused["permissionDecisionReason"]
     assert list(home.iterdir()) == [marker] and marker.read_text() == "2"
     assert not list(root.iterdir())
 

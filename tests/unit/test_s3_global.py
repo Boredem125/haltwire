@@ -85,7 +85,7 @@ def test_uninstall_says_what_happens_to_open_sessions():
     every message, and nothing in that window says why."""
     command()
     out = command(action="uninstall")
-    assert out.index("Open Claude Code and Codex sessions may stop") < out.index("claude: removed")
+    assert out.index("Open Claude Code and Codex sessions may go on without protection") < out.index("claude: removed")
     assert "`claude --resume`" in out[out.index("claude: removed"):]
     assert "sessions" not in command(action="uninstall"), "nothing was installed any more"
 

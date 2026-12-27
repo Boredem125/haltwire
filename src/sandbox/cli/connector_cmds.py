@@ -367,6 +367,12 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
 
         if codex_machine and only == "claude":
             raise click.UsageError("--codex-machine conflicts with --only claude")
+        from sandbox.connector import store_python
+
+        try:
+            store_python.settle(needed=True)
+        except store_python.StorePythonError as exc:
+            raise click.ClickException(str(exc)) from exc
         run(True, "codex" if codex_machine else only, from_source, claude_version)
         return
     if only or from_source or claude_version:
@@ -455,6 +461,9 @@ def init_cmd(path: str, claude: bool, mcp: bool, codex: bool, codex_hooks: bool,
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         click.echo(f"  policy replaced: version {entry['version']}, an approved older one stays in the history")
+    from sandbox.connector.policy_versions import keep_first
+
+    keep_first(_Layout(result["root"]))  # before a script can change it
     if had_policy and not replace_policy:
         from sandbox.connector.policy import load_policy as _load
 
@@ -991,9 +1000,9 @@ def status_cmd(path: str, as_json: bool) -> None:
 def _enforced_runners(layout) -> list[str]:
     """The `shell.allow_runners` entries in force (the approved version's), else []."""
     try:
-        from sandbox.connector.policy_versions import enforced_policy
+        from sandbox.connector.policy_versions import policy_in_force, version_info
 
-        policy, info = enforced_policy(layout)
+        policy, info = policy_in_force(layout), version_info(layout)
         return list(policy.shell.allow_runners) if info.get("state") in ("approved", "drift") else []
     except Exception:  # noqa: BLE001
         return []
@@ -1140,9 +1149,9 @@ def _show_decisions_status(layout, pending: list) -> None:
 def _describe_runners(layout) -> str:
     runners = _enforced_runners(layout)
     if not runners:
-        from sandbox.connector.policy_versions import enforced_policy
+        from sandbox.connector.policy_versions import policy_in_force
 
-        if enforced_policy(layout)[0].shell.session_tools:
+        if policy_in_force(layout).shell.session_tools:
             return "test and build tools ask once per agent session"
         return "none opted in (pytest, npm run/test and similar escalate)"
     return "opted in (approved): " + ", ".join(runners) + " run without a human"

@@ -570,7 +570,7 @@ function Invoke-Uninstall {
 
     Say 'WARNING: this removes haltwire for the whole computer. Every project of every user loses its protection:'
     Say 'agents will read, write and run commands without any check by haltwire.'
-    Say 'Open Claude Code and Codex sessions may stop: then they block every message until they are started again.'
+    Say 'Open Claude Code and Codex sessions may go on without protection, or block every message until they are started again.'
     if (-not $Yes) {
         [Console]::Out.Write('Type yes to go on: ')
         $answer = [Console]::In.ReadLine()

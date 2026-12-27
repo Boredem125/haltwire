@@ -306,18 +306,33 @@ def decide(agent: str, raw: bytes) -> dict:
         raise WorkspaceError("Expected a hook event object.")
     kind = payload.get("hook_event_name")
     if kind == "PreToolUse":
-        return asyncio.run(pre(agent, payload))
+        try:
+            return asyncio.run(pre(agent, payload))
+        except WorkspaceError as exc:
+            return {"hookSpecificOutput": {"hookEventName": kind, "permissionDecision": "deny",
+                                           "permissionDecisionReason": f"haltwire refuses this call: {exc}"}}
     if agent == "claude" and kind == "Notification":
         return asyncio.run(hook_eval.post_tool_use(payload, sessions.resolve_event(agent, payload)))
     if agent == "claude" and kind in ("PostToolUse", "PostToolUseFailure"):
         return asyncio.run(post(payload))
+    if kind == "SessionStart" or agent == "claude" and kind == "UserPromptSubmit":
+        try:
+            return _begin(agent, kind, payload)
+        except WorkspaceError as exc:
+            # A repair of the installation can't help here. Say what does.
+            said = f"haltwire blocks this session: {exc}"
+            if kind == "UserPromptSubmit":
+                return {"decision": "block", "reason": said}
+            return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": said}}
+    raise WorkspaceError(f"Unsupported {agent} event.")
+
+
+def _begin(agent: str, kind: str, payload: dict) -> dict:
     check_format()
     if kind == "SessionStart":
         layout = sessions.resolve_event(agent, payload)
         context = hook_eval.session_start_context(layout, layout.pin["generation"])
         update_status(layout, restarted=payload.get("source") != "compact")
         return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": context}}
-    if agent == "claude" and kind == "UserPromptSubmit":
-        update_status(sessions.resolve_event(agent, payload))
-        return {}
-    raise WorkspaceError(f"Unsupported {agent} event.")
+    update_status(sessions.resolve_event(agent, payload))
+    return {}

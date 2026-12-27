@@ -49,6 +49,21 @@ def _codex_entry():
     return entries[0]
 
 
+def _launcher(root, name):
+    """Compare a copy of the launcher with its checksum, or without one with the other copy."""
+    marker = root / "launcher.sha256"
+    if cm.exists(marker):
+        cm.check(marker)
+        expected = marker.read_text("ascii")
+        if not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ValueError(f"damaged {marker}")
+    else:
+        expected = hashlib.sha256((root / "launcher.saved").read_bytes()).hexdigest()
+    cm.check(root / name)
+    if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+        raise ValueError(f"damaged {root / name}")
+
+
 def _runtime(agent, entry):
     """Check what this entry starts. Returns its runtime folder, version folder and program."""
     text = entry["args"][-2] if agent == "claude" else entry["command"]
@@ -60,6 +75,7 @@ def _runtime(agent, entry):
     cm.check(rt.home())
     for filename in ("launcher.py", "active.json", "versions"):
         cm.check(root / filename)
+    _launcher(root, "launcher.py")  # a damaged one refuses every call
     folder = launcher.active(root)
     for path in (folder, folder / "sandbox", folder / "sandbox/connector",
                  folder / "sandbox/connector/machine_hook.py"):
@@ -107,19 +123,7 @@ def verify(agent: str) -> list[str]:
         if entry in (None, "legacy"):
             return []
         root, folder, exe = _runtime(agent, entry)
-        marker = root / "launcher.sha256"
-        if cm.exists(marker):
-            cm.check(marker)
-            expected = marker.read_text("ascii")
-            if not re.fullmatch("[0-9a-f]{64}", expected):
-                return [f"damaged {marker}"]
-            for name in ("launcher.py", "launcher.saved"):
-                path = root / name
-                cm.check(path)
-                if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                    return [f"damaged {path}"]
-        elif (root / "launcher.py").read_bytes() != (root / "launcher.saved").read_bytes():
-            return [f"damaged {root / 'launcher.py'}"]
+        _launcher(root, "launcher.saved")
         for path in rt.tree(folder):
             cm.check(path)
         rt.verify_python(exe)

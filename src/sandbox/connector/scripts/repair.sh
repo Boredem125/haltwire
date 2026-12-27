@@ -444,7 +444,7 @@ uninstall() {
 
     say 'WARNING: this removes haltwire for the whole computer. Every project of every user loses its protection:'
     say 'agents will read, write and run commands without any check by haltwire.'
-    say 'Open Claude Code and Codex sessions may stop: then they block every message until they are started again.'
+    say 'Open Claude Code and Codex sessions may go on without protection, or block every message until they are started again.'
     if [ -z "$yes" ]; then
         printf 'Type yes to go on: '
         answer=''

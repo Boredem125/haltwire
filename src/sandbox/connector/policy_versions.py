@@ -208,8 +208,9 @@ def accepted_content(layout: FolderLayout, kind: str) -> dict[str, Any] | None:
     return load_object(layout, sha) if sha else None
 
 
-def _keep_first(layout: FolderLayout) -> None:
-    """A project from before 0.2.0 has no accepted copy yet: start with the policy it has."""
+def keep_first(layout: FolderLayout) -> None:
+    """Start the accepted copy with the policy the project has: at the end of `init`, or at the first
+    call in a project from before 0.2.0."""
     file = policy_accepted.path(layout)
     if file is None or file.exists():
         return
@@ -648,7 +649,7 @@ def enforced_policy(layout: FolderLayout) -> tuple[FolderPolicy, dict[str, Any]]
     """
     checkout = layout
     layout = layout.policy_owner
-    _keep_first(layout)
+    keep_first(layout)
     effective, info, materialize, drifted = _evaluate(layout)
     if drifted:
         store(layout, effective)

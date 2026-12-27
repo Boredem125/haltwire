@@ -207,6 +207,8 @@ def _machine(name, layout, state, runtime, fault, full):
     settings = machine_install.dropin() if name == "claude" else cm.hooks_file()
     repair = ("Run `haltwire init --codex-machine` as administrator" if name == "codex" else
               "Run `haltwire init --global` as administrator")
+    if fault.startswith("damaged") and "launcher.py" in fault:
+        repair = f"As administrator, run {rt.home() / rt.REPAIR} repair"
     facts = dict(hook="machine", root=layout.root, runtime=runtime, files={"settings": settings})
     if state == "locked" and runtime is None:
         return answer(name, UNKNOWN, "The machine-wide hook could not be read", repair, **facts)

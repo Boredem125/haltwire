@@ -381,8 +381,8 @@ def _run(install, only, from_source, override):
         if installed:
             # They keep the hook in memory, and a hook without its program blocks the agent.
             # Not always: some sessions notice that the hook is gone and go on.
-            click.echo("Open Claude Code and Codex sessions may stop: then they block every message until "
-                       "they are started again. Close them first if you can.")
+            click.echo("Open Claude Code and Codex sessions may go on without protection, or block every "
+                       "message until they are started again. Close them first if you can.")
     for agent in ready:
         try:
             if not admin:

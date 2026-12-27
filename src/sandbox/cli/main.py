@@ -41,9 +41,16 @@ def _get_version() -> str:
 
 @click.group()
 @click.version_option(version=_get_version(), prog_name="haltwire")
-def cli() -> None:
+@click.pass_context
+def cli(ctx: click.Context) -> None:
     """AI Agent Sandbox Security System — CLI management."""
-    pass
+    from sandbox.connector import store_python
+
+    try:
+        store_python.settle()
+    except store_python.StorePythonError as exc:
+        if ctx.invoked_subcommand != "uninstall":  # the way out always works
+            raise click.ClickException(str(exc)) from exc
 
 
 # Folder-connector commands (init / watch / approve / deny / status).
