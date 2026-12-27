@@ -14,7 +14,7 @@ from pathlib import Path
 from sandbox.connector import codex_machine as cm
 from sandbox.connector import machine_runtime as rt
 
-EVENTS = (*cm.EVENTS, "UserPromptSubmit", "PostToolUse", "PostToolUseFailure")
+EVENTS = (*cm.EVENTS, "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Notification")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 AGENTS = ("claude", "codex")
 
@@ -128,7 +128,21 @@ def check_claude():
 def owned(data):
     try:
         entry = data["hooks"]["PreToolUse"][0]["hooks"][0]
-        return data == settings(entry) and entry["args"][-1] == "claude" and "launcher.py" in entry["args"][-2]
+        root = Path(entry["args"][-2]).parent
+        program = Path(entry["command"])
+        if root.parent != rt.home() / "runtime" or not program.is_absolute():
+            return False
+        if not re.fullmatch(r"python[0-9.]*(?:\.exe)?", program.name) or ".." in program.parts or root.name == "..":
+            return False
+        # A copied interpreter belongs to the launcher's own runtime.
+        copied = root / ("python" if os.name == "nt" else "python/bin")
+        if program.is_relative_to(root.parent) and program.parent != copied:
+            return False
+        expected = settings(rt.handler("claude", root, program))
+        # Only the last event was absent before Notification.
+        if "Notification" not in data["hooks"]:
+            del expected["hooks"]["Notification"]
+        return json.dumps(data) == json.dumps(expected)
     except (TypeError, KeyError, IndexError, AttributeError):
         return False
 
@@ -290,10 +304,38 @@ def run(install, only, from_source=False, override=None):
         raise click.ClickException(f"Cannot lock the machine installation. {exc}") from exc
 
 
+def _advice(exc):
+    """What a person can do about a place that ordinary users can change."""
+    if not isinstance(exc, cm.OpenPlaceError):
+        return []
+    path = exc.path
+    ours = {*cm.system_folders(), managed(), dropin().parent, dropin(), cm.hooks_file(), cm.starter_file(),
+            rt.home()}
+    if path not in ours:
+        # The same lock on ProgramData or a drive would break other programs. And a command never
+        # contains a name that somebody else chose: PowerShell runs `$( )` in it, as administrator.
+        return [f"{path} was not made by haltwire. Find out who needs that right before you take it away."]
+    lines = []
+    if path.is_dir():
+        from sandbox.connector.open_questions import clean
+
+        try:
+            names = sorted(clean(p.name, 60) for p in path.iterdir())
+        except OSError:
+            names = ["(can't be read)"]
+        more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+        lines.append(f"Check what is in {path} first: an ordinary user could have put it there. "
+                     f"It holds: {', '.join(names[:10]) or 'nothing'}{more}")
+    else:
+        lines.append(f"Read {path} first: an ordinary user could have changed it.")
+    return [*lines, "Lock it as administrator if that is right, then start this again:",
+            *(f"  {line}" for line in cm.how_to_lock(path))]
+
+
 def _run(install, only, from_source, override):
     import click
 
-    from sandbox.connector import project_hooks
+    from sandbox.connector import machine_state, project_hooks
 
     agents = (only,) if only else AGENTS
     action = "init" if install else "uninstall"
@@ -302,7 +344,7 @@ def _run(install, only, from_source, override):
     if not install:
         click.echo("Warning: removing a machine hook ends its protection in every project.")
     admin = cm.is_admin()
-    results, ready = {}, []
+    results, ready, advice = {}, [], []
     failed = not admin
     for agent in agents:
         try:
@@ -318,6 +360,7 @@ def _run(install, only, from_source, override):
             ready.append(agent)
         except Exception as exc:
             failed = True
+            advice += _advice(exc)
             results[agent] = f"failed: {exc}"
     click.echo("Plan: " + ", ".join(f"{a} {action if a in ready else results[a]}" for a in agents))
     if not admin:
@@ -334,6 +377,12 @@ def _run(install, only, from_source, override):
                    "also change the files and hashes being copied.")
     if not install:
         project_hooks.warn_unprotected(agents)
+        installed = [agent for agent in ready if machine_state.look(agent)[0] != "absent"]
+        if installed:
+            # They keep the hook in memory, and a hook without its program blocks the agent.
+            # Not always: some sessions notice that the hook is gone and go on.
+            click.echo("Open Claude Code and Codex sessions may stop: then they block every message until "
+                       "they are started again. Close them first if you can.")
     for agent in ready:
         try:
             if not admin:
@@ -345,14 +394,20 @@ def _run(install, only, from_source, override):
                 results[agent] = "removed" if _remove_agent(agent) else "absent"
         except Exception as exc:
             failed = True
+            advice += _advice(exc)
             results[agent] = f"failed: {exc}"
     for agent in agents:
         click.echo(f"{agent}: {results[agent]}")
+    for line in dict.fromkeys(advice):  # both agents can meet the same folder
+        click.echo(line)
     claude = results.get("claude", "")
     if claude.startswith("installed"):
         click.echo("Each user can show the status line badge, without administrator rights: haltwire badge on")
     elif claude in ("removed", "absent"):
         click.echo("Each user who turned the status line badge on should run: haltwire badge off")
+    if "removed" in results.values():
+        click.echo("Start your agents again now. In Claude Code, `claude --resume` in the same folder "
+                   "continues a conversation.")
     if install:
         project_hooks.list_old()
     if failed:

@@ -44,7 +44,7 @@ def export_evidence_cmd(path: str, out: str, since: str | None, until: str | Non
         click.echo(f"  {len(s['failed_checks'])} failed check(s), listed in summary.json:")
         for f in s["failed_checks"]:
             click.echo(f"    {f['file']}: {f['check']}: {f['detail']}")
-    click.echo("Verify with: sandbox verify-evidence <pack> --exporter-key <key above>")
+    click.echo("Verify with: haltwire verify-evidence <pack> --exporter-key <key above>")
 
 
 @click.command("verify-evidence")

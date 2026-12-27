@@ -347,6 +347,67 @@ def test_nothing_to_restore_changes_nothing_and_names_uninstall(box):
     assert f"{box.script.name}\" uninstall" in out
 
 
+FOREIGN_CLAUDE = ("extra key", "order", "missing", "extra handler", "different", "legacy changed", "all changed", "wrong runtime")
+
+
+def foreign_claude(data, case):
+    # Round-trip each case so handlers do not share a dict.
+    value = json.loads(dumps(data))
+    hooks = value["hooks"]
+    handlers = hooks["SessionStart"][0]["hooks"]
+    if case == "extra key":
+        value["other"] = True
+    elif case == "order":
+        hooks["SessionStart"] = hooks.pop("SessionStart")
+    elif case == "missing":
+        del hooks["PostToolUse"]
+    elif case == "extra handler":
+        handlers.append(handlers[0])
+    elif case == "different":
+        handlers[0]["timeout"] = 1
+    else:
+        if case == "legacy changed":
+            del hooks["Notification"]
+        for groups in hooks.values():
+            entry = groups[0]["hooks"][0]
+            if case == "wrong runtime":
+                path = entry["args"][-2]
+                sep = "/" if "/" in path else "\\"
+                entry["command"] = path.rsplit(sep, 2)[0] + sep + "other" + sep + "python" + sep + "python3"
+            else:
+                entry["onFailure"] = "allow"
+    return value
+
+
+@pytest.mark.parametrize("verb", ["repair", "uninstall"])
+def test_claude_shapes(kind, tmp_path, verb):
+    box = Box(tmp_path / "legacy", kind)
+    data = box.claude_settings()
+    del data["hooks"]["Notification"]
+    box.claude.write_bytes(dumps(data))
+    box.active("py-b", "v2", "")
+    box.install(previous_runtime="py-a")
+    done = box.run(verb, *([box.yes] if verb == "uninstall" else []))
+    assert (done.returncode, done.stderr) == (0, ""), done.stdout
+    if verb == "repair":
+        expected = box.claude_settings("py-a")
+        del expected["hooks"]["Notification"]
+        assert json.loads(box.claude.read_bytes()) == expected
+    else:
+        assert not box.claude.exists()
+
+
+def test_claude_shapes_foreign(kind, tmp_path):
+    def check(box, case):
+        box.active("py-b", "v2", "")
+        box.install(previous_runtime="py-a")
+        box.claude.write_bytes(dumps(foreign_claude(box.claude_settings(), case)))
+        return box.refusal("uninstall", box.yes, text="has settings haltwire cannot")
+
+    cases = {name: name for name in FOREIGN_CLAUDE}
+    assert each(kind, tmp_path, cases, check) == dict.fromkeys(cases, "refused")
+
+
 def test_a_damaged_install_json_is_refused_by_repair(kind, tmp_path):
     empty = {"previous_runtime": "", "claude_file": "", "codex_file": ""}
     cases = {
@@ -652,6 +713,8 @@ def test_uninstall_removes_our_files_and_nothing_else(box):
     assert (done.returncode, done.stderr) == (0, ""), done.stdout
     assert "Every project of every user loses its protection" in done.stdout
     assert "haltwire is removed. Next:" in done.stdout
+    assert done.stdout.index("Open Claude Code and Codex sessions may stop") < done.stdout.index("Removed ")
+    assert "`claude --resume`" in done.stdout
     assert box.files() == {"haltwire-test-folder": b"trust-me",
                            **{str(p.relative_to(box.top)): d for p, d in org.items()}}
     assert not box.home.exists()

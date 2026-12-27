@@ -37,9 +37,13 @@ class AgentIdentity:
     project: str = ""           # project/root name
     user: str = ""              # the human the agent is operating on behalf of
     trust_level: str = _DEFAULT_TRUST
+    subagent_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.subagent_id:
+            del data["subagent_id"]
+        return data
 
     def label(self) -> str:
         """Compact human label for watch panels and logs."""
@@ -103,6 +107,7 @@ def from_payload(payload: dict[str, Any], layout, policy: Any = None) -> AgentId
         project=project,
         user=agent.get("user") or session.get("user") or _default_user(),
         trust_level=trust,
+        subagent_id=payload.get("agent_id") or "",
     )
 
 

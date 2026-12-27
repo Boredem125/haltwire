@@ -25,6 +25,7 @@ from sandbox.connector import (
     worktrees,
 )
 from sandbox.connector.layout import FolderLayout
+from sandbox.connector.policy import hook_wait_seconds
 from sandbox.connector.workspace import (
     WorkspaceError,
     _directory,
@@ -220,9 +221,11 @@ def _write_status(layout, denials, restarted=False):
     flags = worktrees._flag_paths(layout.base)
     if group:
         flags += worktrees._group_flag_paths(group)
-    preset = json.loads(_read(layout.policy_file)).get("preset")
+    policy = json.loads(_read(layout.policy_file))
+    preset = policy.get("preset")
     fields = {
         "format": 1, "agent": "claude", "session": pin["session"], "root": str(layout.root),
+        "wait_seconds": hook_wait_seconds(policy),
         "preset": preset if preset in presets.SUMMARY else "", "blocked": 0,
         "pending_dir": str(layout.pending_dir), "freeze_files": [str(f) for f in flags],
         "hook_file": str(machine_install.dropin()), "hook_marker": "launcher.py", "updated": 0,
@@ -277,6 +280,10 @@ async def pre(agent: str, payload: dict, *, project=False) -> dict:
 
 async def post(payload: dict, *, project=False) -> dict:
     check_format()
+    if not project and sessions.never_seen(payload):
+        return {"hookSpecificOutput": {"hookEventName": payload["hook_event_name"], "additionalContext": (
+            "haltwire was turned on while this call was running, so this one call was not checked. "
+            "The next calls are checked.")}}
     try:
         layout = sessions.resolve_event("claude", payload)
     except (WorkspaceError, OSError, ValueError):
@@ -300,6 +307,8 @@ def decide(agent: str, raw: bytes) -> dict:
     kind = payload.get("hook_event_name")
     if kind == "PreToolUse":
         return asyncio.run(pre(agent, payload))
+    if agent == "claude" and kind == "Notification":
+        return asyncio.run(hook_eval.post_tool_use(payload, sessions.resolve_event(agent, payload)))
     if agent == "claude" and kind in ("PostToolUse", "PostToolUseFailure"):
         return asyncio.run(post(payload))
     check_format()

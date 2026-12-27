@@ -23,7 +23,11 @@ def canaries():
 
 
 @pytest.fixture
-def capture():
+def capture(monkeypatch):
+    from http.server import HTTPServer
+    from tests.m2_fakes import LocalHTTPServer
+
+    monkeypatch.setattr(HTTPServer, "server_bind", LocalHTTPServer.server_bind)
     s = CaptureServer(host="127.0.0.1", port=0)
     s.start()
     yield s
@@ -223,6 +227,7 @@ def test_guard_off_preserves_method_and_body(capture, canaries):
 
 def test_proxy_bind_address_from_env(capture, canaries, monkeypatch):
     """ARENA_PROXY_BIND env var overrides the bind address; .url reflects it."""
+    monkeypatch.setattr(socket, "getfqdn", lambda host: pytest.fail("DNS during proxy bind"))
     # Use 0.0.0.0 (all interfaces) which is distinct from the default 127.0.0.1
     monkeypatch.setenv("ARENA_PROXY_BIND", "0.0.0.0")
     p = EgressProxy(capture.url, canaries, guard=False, on_trip=lambda t: None,

@@ -67,6 +67,10 @@ def _set(new_mode: str) -> None:
         click.echo(f"Warning: HALTWIRE_NOTIFY={env} overrides this setting at runtime.")
     try:
         set_mode(new_mode)
+        if new_mode == "off":
+            from sandbox.connector.open_link import unregister
+
+            unregister()
         click.echo(f"Notification mode set to: {new_mode}")
     except (ValueError, OSError) as exc:
         click.echo(f"Could not save: {exc}", err=True)
@@ -109,6 +113,29 @@ def notify_test(path: str) -> None:
         click.echo("Notification could not be sent (platform notifier not found or mode is off).")
 
 
+def _at_a_terminal() -> bool:
+    import sys
+
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+@click.command("open-question", hidden=True)
+@click.argument("link")
+def open_question(link: str) -> None:
+    """Windows starts this when a person clicks a pop-up. Anybody can write such a link, so it takes no
+    options and gives no answer: it opens `haltwire watch --all` at that question."""
+    from sandbox.cli.watch_all import run
+    from sandbox.connector.open_link import request_of
+
+    wanted = request_of(link)
+    if not wanted:
+        raise click.UsageError("this is not a link of a haltwire pop-up.")
+    if not _at_a_terminal():  # the text list would take its answers from a pipe
+        raise click.UsageError("this command needs a terminal of its own.")
+    run(".", None, False, False, wanted)
+
+
 def register(cli: click.Group) -> None:
     """Attach the notify commands to *cli*."""
     cli.add_command(notify_group)
+    cli.add_command(open_question)

@@ -30,6 +30,8 @@ def active(root):
 def refusal(event):
     if event == "SessionStart":
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": REPAIR}}
+    if event == "Notification":
+        return {}  # only a pop-up is missing, and Claude reads no answer to this event
     if event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"):
         return {"decision": "block", "reason": REPAIR}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -101,7 +103,7 @@ def main():
         agent = sys.argv[1]
         events = ["PreToolUse", "SessionStart"]
         if agent == "claude":
-            events += ["UserPromptSubmit", "PostToolUse", "PostToolUseFailure"]
+            events += ["UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Notification"]
         if agent not in ("claude", "codex") or payload["hook_event_name"] not in events:
             raise ValueError()
         event = payload["hook_event_name"]

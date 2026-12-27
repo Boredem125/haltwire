@@ -15,6 +15,14 @@ def tmp_audit_dir(tmp_path):
     return str(audit_dir)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _key_home_before_the_tests(tmp_path_factory):
+    """Fixtures for a module or the whole session run before the one below."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("SANDBOX_KEY_HOME", str(tmp_path_factory.mktemp("keyhome-session")))
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _isolated_key_home(tmp_path_factory, monkeypatch):
     """M1 T2 (ADR 0007): signing keys live in a key home outside every workspace. Point it at a

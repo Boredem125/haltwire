@@ -150,7 +150,17 @@ def network_drive(path: str | Path) -> bool:
         # Unknown drives cannot safely be treated as local.
         return ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(anchor)) in (0, 1, 4)
     if sys.platform == "darwin":
-        return not _darwin_local(path)
+        # statfs needs something that exists. For a deleted folder ask about the nearest one above.
+        folder = Path(path).absolute()
+        while folder != folder.parent:
+            try:
+                os.lstat(folder)
+                break
+            except (FileNotFoundError, NotADirectoryError):
+                folder = folder.parent
+            except (OSError, ValueError):
+                return True
+        return not _darwin_local(folder)
     if sys.platform.startswith("linux"):
         longest = -1
         fs = ""

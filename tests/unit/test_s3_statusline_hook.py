@@ -14,7 +14,7 @@ from sandbox.connector import keyhome, machine_install, machine_runtime, worktre
 from sandbox.connector.policy import load_policy, save_policy
 from tests.unit.test_s3_machine_hook import SID, decide, event, start
 from tests.unit.test_s3_repair import KINDS, WINDOWS, posix
-from tests.unit.test_s3_statusline import AMBER, EVIL, FROZEN, UNKNOWN, Desk, normal
+from tests.unit.test_s3_statusline import EVIL, FROZEN, UNKNOWN, Desk, normal
 
 
 @pytest.fixture(params=KINDS)
@@ -63,6 +63,15 @@ def change_policy(layout, **change):
     save_policy(policy, layout.policy_file)
 
 
+def test_status_reports_hook_wait_limit(hooked):
+    layout = start(hooked[0])
+    file = keyhome.key_home_root() / "status" / f"{SID}.json"
+    assert json.loads(file.read_bytes())["wait_seconds"] == 55
+    change_policy(layout, escalation_timeout_seconds=7)
+    start(hooked[0], source="clear")
+    assert json.loads(file.read_bytes())["wait_seconds"] == 7
+
+
 @pytest.mark.timeout(180)  # a dozen script starts
 def test_the_real_hook_and_the_real_script(kind, tmp_path, hooked, monkeypatch):
     project, other = hooked
@@ -81,7 +90,7 @@ def test_the_real_hook_and_the_real_script(kind, tmp_path, hooked, monkeypatch):
     change_policy(layout, native_prompt=False, escalation_timeout_seconds=0)
     decide("claude", event(project, tool_use_id="q", tool_input={"command": "curl -s https://example.invalid"}))
     waiting = show()
-    assert "[FLINCH solo] 1 pending \u00b7 3 blocked \u00b7 WAITING " in waiting and waiting.startswith(AMBER)
+    assert waiting == normal("solo", 3).replace("0 pending", "1 pending")
 
     # A session of another project has its own badge, and neither is shown in the other's place.
     second = SID[:-1] + "2"
@@ -91,9 +100,9 @@ def test_the_real_hook_and_the_real_script(kind, tmp_path, hooked, monkeypatch):
     assert show(other, SID) == show(project, second) == UNKNOWN
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
 
-    # /clear starts the count again. A question that nobody answered still waits.
+    # /clear starts the count again. A question that nobody answered stays open.
     layout = start(project, source="clear")
-    assert "[FLINCH solo] 1 pending \u00b7 0 blocked \u00b7 WAITING " in show()
+    assert show() == normal("solo", 0).replace("0 pending", "1 pending")
     question, = layout.pending_dir.glob("*.json")
     question.unlink()
     assert show() == normal("solo", 0)

@@ -128,7 +128,7 @@ def _read_settings(path: Path) -> dict[str, Any]:
             if not isinstance(hooks, dict):
                 raise ValueError("expected hooks to be an object")
             for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure",
-                          "SessionStart", "UserPromptSubmit", "BeforeTool"):
+                          "SessionStart", "UserPromptSubmit", "Notification", "BeforeTool"):
                 entries = hooks.get(event, [])
                 if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
                     raise ValueError(f"invalid {event} hook list")
@@ -1201,6 +1201,15 @@ def _merge_settings(layout: FolderLayout, stub_path: Path, python: str | None = 
     }
     ptuf.insert(0, ptuf_entry)
 
+    # Notification: Claude says that a question is still open. The same stub.
+    note = hooks.setdefault("Notification", [])
+    note[:] = keep_other_handlers("claude", note)
+    note.insert(0, {
+        _MARKER: True,
+        "matcher": "permission_prompt",
+        "hooks": [_hook(post_stub, 30)],
+    })
+
     _write_settings(target, existing)
     return target
 
@@ -1237,7 +1246,8 @@ def uninstall(root: str | Path, *, keep_data: bool = False) -> dict[str, Any]:
             continue
         hooks = existing.get("hooks", {})
         changed = False
-        for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "UserPromptSubmit"):
+        for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "UserPromptSubmit",
+                      "Notification"):
             entries = hooks.get(event, [])
             kept = [h for h in entries if not h.get(_MARKER)]
             if len(kept) != len(entries):

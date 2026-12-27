@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -130,7 +131,7 @@ def test_a_policy_without_a_template_name_shows_custom(kind, tmp_path):
     """The hook writes "" for a policy from before the templates, and for any other name."""
     def waiting(desk):
         desk.write(preset="")
-        desk.ask(age=7230)
+        desk.ask(age=10)
 
     got = each(kind, tmp_path, {"quiet": lambda d: d.write(preset=""), "waiting": waiting})
     assert got["quiet"] == normal("custom")
@@ -158,6 +159,20 @@ def test_frozen_by_any_flag_even_when_the_status_file_is_old(kind, tmp_path):
     assert each(kind, tmp_path, cases) == dict.fromkeys(cases, FROZEN)
 
 
+def test_retry_only_question_is_counted_without_blinking(desk):
+    desk.ask(kind="tool_call")
+    assert desk.run() == normal().replace("0 pending", "1 pending")
+
+
+def test_expired_questions_stay_counted(desk):
+    desk.ask("old", 120)
+    desk.ask("recent", 22)  # POSIX date rounds down to whole seconds.
+    desk.write(wait_seconds=10)
+    assert desk.run() == normal().replace("0 pending", "2 pending")
+    desk.write(wait_seconds=55)
+    assert re.search(r"2 pending .* WAITING [2-4]\ds", desk.run())
+
+
 def test_waiting_shows_count_and_the_longest_wait(kind, tmp_path):
     def ask(*ages):
         def change(desk):
@@ -166,21 +181,22 @@ def test_waiting_shows_count_and_the_longest_wait(kind, tmp_path):
         return change
 
     got = each(kind, tmp_path, {
-        "minutes": ask(5, 220, 30), "hours": ask(2 * 3600 + 5 * 60 + 20), "days": ask(3 * 86400 + 4 * 3600 + 60)})
-    plain = {name: re.sub(r"\x1b\[[0-9;]*m", "", text) for name, text in got.items()}
-    assert re.fullmatch(r"\[FLINCH solo\] 3 pending \u00b7 5 blocked \u00b7 WAITING 3m [2-5]\ds\n", plain.pop("minutes"))
-    assert plain == {"hours": "[FLINCH solo] 1 pending \u00b7 5 blocked \u00b7 WAITING 2h 05m\n",
-                     "days": "[FLINCH solo] 1 pending \u00b7 5 blocked \u00b7 WAITING 3d 04h\n"}
-    assert all(text.startswith(AMBER) and text.endswith(f"{ESC}[0m\n") for text in got.values())
+        "mixed": ask(5, 220, 32), "hours": ask(2 * 3600 + 5 * 60 + 20), "days": ask(3 * 86400 + 4 * 3600 + 60)})
+    mixed = got.pop("mixed")
+    assert mixed.startswith(AMBER) and mixed.endswith(f"{ESC}[0m\n")
+    assert re.sub(r"\d+s(?=\x1b)", "Ns", mixed[len(AMBER[0]):]) == (
+        f"[FLINCH solo] 3 pending \u00b7 5 blocked \u00b7 WAITING Ns{ESC}[0m\n")
+    assert re.search(r"WAITING [34]\ds", mixed)
+    assert got == dict.fromkeys(("hours", "days"), normal().replace("0 pending", "1 pending"))
 
 
 def test_waiting_alternates_between_two_frames(desk):
-    desk.ask(age=7230)
+    desk.ask(age=12)
     seen = set()
-    end = time.monotonic() + 40
+    end = time.monotonic() + 15
     while len(seen) < 2 and time.monotonic() < end:
-        seen.add(desk.run())
-    text = "[FLINCH solo] 1 pending \u00b7 5 blocked \u00b7 WAITING 2h 00m"
+        seen.add(re.sub(r"WAITING [12]\ds", "WAITING Ns", desk.run()))
+    text = "[FLINCH solo] 1 pending \u00b7 5 blocked \u00b7 WAITING Ns"
     assert seen == {f"{frame}{text}{ESC}[0m\n" for frame in AMBER}
 
 
@@ -236,6 +252,7 @@ def test_values_that_haltwire_never_writes_give_unknown(kind, tmp_path):
         "format 2": value(format=2), "format text": value(format="1"), "codex": value(agent="codex"),
         "other session": value(session=SESSION.replace("0a", "0b")), "preset": value(preset="custom"),
         "preset case": value(preset="SOLO"), "blocked negative": value(blocked=-1), "blocked text": value(blocked="5"),
+        "invalid wait": value(wait_seconds="55"), "oversized wait": value(wait_seconds=56),
         "blocked fraction": value(blocked=1.5), "blocked huge": value(blocked=10 ** 7), "blocked true": value(blocked=True),
         "updated in the future": value(updated=time.time() + 3600), "updated text": value(updated="now"),
         "relative root": value(root="."), "relative pending": value(pending_dir="pending"),
@@ -354,8 +371,7 @@ def test_text_in_a_question_or_an_extra_field_is_never_printed(kind, tmp_path):
 
     cases = {"question": question, "extra field": lambda d: d.write(note=EVIL)}
     got = each(kind, tmp_path, cases)
-    assert got.pop("question") in {
-        f"{frame}[FLINCH solo] 2 pending \u00b7 5 blocked \u00b7 WAITING 2h 00m{ESC}[0m\n" for frame in AMBER}
+    assert got.pop("question") == normal().replace("0 pending", "2 pending")
     # statusline.sh refuses control characters in every field, also in one it doesn't use.
     assert got == {"extra field": normal() if kind == "ps1" else UNKNOWN}
 
@@ -373,6 +389,10 @@ def test_the_key_home_is_found_like_in_keyhome_py(kind, tmp_path):
 
     if kind == "ps1":
         cases = {"LOCALAPPDATA": moved("agg", "keys", LOCALAPPDATA="user")}
+    elif sys.platform == "darwin":
+        parts = ("Library", "Application Support", "agg", "keys")
+        cases = {"HOME": moved(*parts, HOME="user"),
+                 "XDG_DATA_HOME": moved(*parts, HOME="user", XDG_DATA_HOME="ignored")}
     else:
         cases = {"XDG_DATA_HOME": moved("agg", "keys", XDG_DATA_HOME="user", HOME="nobody"),
                  "HOME": moved(".local", "share", "agg", "keys", HOME="user")}
@@ -383,7 +403,9 @@ def test_the_sh_script_runs_in_a_plain_posix_shell(tmp_path):
     desk = Desk(tmp_path / "desk", "sh")
     assert desk.run(shell="dash") == normal()
     desk.ask(age=7230)
-    assert "] 1 pending \u00b7 5 blocked \u00b7 WAITING 2h 00m" in desk.run(shell="dash")
+    assert desk.run(shell="dash") == normal().replace("0 pending", "1 pending")
+    desk.ask("live")
+    assert desk.run(shell="dash").startswith(AMBER)
     desk.flags[0].touch()
     assert desk.run(shell="dash") == FROZEN
     desk.file.unlink()

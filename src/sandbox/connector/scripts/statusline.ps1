@@ -79,6 +79,12 @@ try {
     }
     $blocked = Get-Value $status 'blocked' 'number'
     if ($blocked -cnotmatch '\A(?:0|[1-9][0-9]{0,5})\z') { Stop-Here }
+    $limit = 55  # Older files lack the policy timeout.
+    if ($status.SelectSingleNode('/root/wait_seconds')) {
+        $limit = Get-Value $status 'wait_seconds' 'number'
+        if ($limit -cnotmatch '\A(0|[1-9][0-9]?)\z' -or [int]$limit -gt 55) { Stop-Here }
+        $limit = [int]$limit
+    }
     $updated = Get-Value $status 'updated' 'number'
     if ($updated -cnotmatch '\A[0-9]{9,11}(?:\.[0-9]+)?\z' -or [double]$updated -gt $now + 300) { Stop-Here }
     $pendingDir = Get-Folder (Get-Value $status 'pending_dir' 'string')
@@ -120,29 +126,28 @@ try {
     elseif (-not $unsure) {
         # Every file in pending\ is one question. A question answered while this runs is gone.
         $count = 0
-        $oldest = $now
+        $oldest = $null
         foreach ($file in [IO.Directory]::GetFileSystemEntries($pendingDir, '*.json')) {
             try { $text = [IO.File]::ReadAllText($file) } catch [IO.FileNotFoundException] { continue }
             $made = [regex]::Matches($text, '(?m)^  "created_at": ([0-9]{9,11}(?:\.[0-9]+)?),?\r?$')
             if ($made.Count -ne 1 -or $text -notmatch '\A\{[\s\S]*\}\s*\z') { Stop-Here }
             $at = [double]$made[0].Groups[1].Value
             if ($at -gt $now + 5) { Stop-Here }
-            $oldest = [Math]::Min($oldest, $at)
+            $retry = $text -cmatch '(?m)^  "kind": "tool_call",?\r?$'
+            if (-not $retry -and $limit -gt 0 -and $now - $at -lt $limit -and ($null -eq $oldest -or $at -lt $oldest)) {
+                $oldest = [Math]::Min($now, $at)
+            }
             $count++
         }
-        if ($count) {
+        if ($null -ne $oldest) {
             $s = [int][Math]::Floor($now - $oldest)
-            $d = [Math]::Floor($s / 86400); $h = [Math]::Floor($s / 3600) % 24; $m = [Math]::Floor($s / 60) % 60
-            if ($d) { $waited = '{0}d {1:00}h' -f $d, $h }
-            elseif ($h) { $waited = '{0}h {1:00}m' -f $h, $m }
-            elseif ($m) { $waited = '{0}m {1:00}s' -f $m, ($s % 60) }
-            else { $waited = "${s}s" }
+            $waited = "${s}s"
             # Two frames: they change every five seconds, the refreshInterval above.
             $style = '1;38;5;214'
             if ([Math]::Floor($now / 5) % 2) { $style = '7;38;5;214' }
             $badge = "$esc[${style}m[FLINCH $preset] $count pending$dot$blocked blocked${dot}WAITING $waited$esc[0m"
         }
-        else { $badge = "$esc[32m[FLINCH $preset]$esc[0m 0 pending$dot$blocked blocked" }
+        else { $badge = "$esc[32m[FLINCH $preset]$esc[0m $count pending$dot$blocked blocked" }
     }
 }
 catch { $badge = "$esc[33m[FLINCH ?]$esc[0m" }

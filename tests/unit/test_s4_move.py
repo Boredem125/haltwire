@@ -16,7 +16,7 @@ from .s4_move_fixture import CODEX, LOCAL, SHARED, place  # noqa: F401
 from .test_s3_coverage import Place
 
 CLOSED = "Are all agent sessions in this folder and its worktrees closed?"
-EVENTS = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "UserPromptSubmit"}
+EVENTS = {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "UserPromptSubmit", "Notification"}
 
 
 def files(root):

@@ -96,3 +96,67 @@ async def test_get_content_of_decoy_still_trips(tmp_path):
     assert hso["permissionDecision"] == "deny"
     assert "TRIPWIRE" in hso["permissionDecisionReason"]
     assert (lo.state_dir / "quarantine.json").exists()
+
+
+@pytest.mark.parametrize("command", [
+    "(Get-Item x).Delete()", "(Get-Item x).Length.ToString()", "(Get-Acl x).Access[0]",
+    "(Get-Acl x).Access[$i]", "(Get-Acl x).Access[(Get-Item y)]",
+    "(Get-Item $(Get-Content x)).Length", "$(Get-Item x).Length", "(Get-Item $x).Length",
+    "(Get-Item x).$name", "(Get-Item x).(Get-Content key)", "(Get-Item x).'Length'",
+    "(Get-Item x).{Length}", "(Get-Item x).Name = 'y'", "$x = (Get-Item x).Name",
+    "(& Get-Item x).Length", "(. ./script.ps1).Name", "(Get-Item x).Name > y",
+    "(Get-Item x 2>&1).Name", "([io.file]::ReadAllText('x')).Length",
+    "(Remove-Item x).Name", "(ri x).Name", "(del x).Name", "(iex x).Length",
+    "(Get-Item x).Name | % { $_ }", "(Get-Item x).Name | Set-Content y",
+    "(Get-Item x).Name | Write-Output; Remove-Item x", "(Get-Item x).Name | & echo",
+    "(Get-Item x).Name || Write-Output x", "(Get-Item x).Name | Get-Content",
+    "(Get-Item x).Name | Write-Output $(whoami)", "(Get-Item x).Name | Write-Output > y",
+    "(Get-Item x; Get-Item y).Name", "((Get-Item x)).Length", "(Get-Item (pwd)).Length",
+    "(Get-Item x).Na`me", "(Get-`Item x).Length", "(Get-Item x`)).Length",
+    "(Get-Item x).Length\nRemove-Item x", "(Get-Item x\r\nRemove-Item y).Name",
+    "(Get-Item x`\n).Name", "(Get-Item \u2013Path x).Name", "(Get\u2014Item x).Name",
+    "(Get-Item \u201cx\u201d).Length", "(Get-Item \u2018x\u2019).Length",
+    "(Get-Item 'x).Length", '(Get-Item "$env:HOME").Name', "(Get-Item 'x''y').Name",
+    "(Get-Item x).\"$name\"", "(Get-Item x).Name # comment", "(Get-Item @args).Name",
+    "(Get-Item --% x).Name", "(Get-Acl -InputObject x).Owner", "(Get-Item x).Name++",
+    "(Get-Item x).Name | Write-Output -OutVariable x", "(Get-Item x).Name | tee y",
+    r"(Get-Item ..\secret).Name", r"(Get-Acl '\\server\share\file').Owner",
+    "(Get-Content env:SECRET).Length", "(Get-Item .sandbox/policy.json).Length",
+    "(Get-Acl -Path:../private).Owner", "(Get-Acl //server/share).Owner",
+    "(Get-Content hidden.txt).Length", "(Get-Acl hidden.txt).Owner",
+])
+def test_property_attack(lay, command):
+    policy = FolderPolicy()
+    policy.read.deny_globs = ["hidden.txt"]
+    result = classify("PowerShell", {"command": command}, policy, lay, cwd=str(lay.root))
+    assert result.verdict in ("deny", "escalate"), (command, result)
+
+
+def test_property_requires_policy_permission(lay):
+    policy = FolderPolicy()
+    policy.shell.allow_patterns = []
+    for command in ("(Get-Item x).Name", "(Get-Acl x).Owner"):
+        assert classify("PowerShell", {"command": command}, policy, lay).verdict != "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "(Get-Acl x).Owner", "(Get-Acl -Path x).Access.IdentityReference",
+    "(Get-Item x).Length", "(Get-Content 'a b.txt').Length",
+    r'(Get-Item -LiteralPath ".\a b.txt").Length', "(Get-Location).Path",
+    "(Get-ChildItem -Force).Count", "(get-item x).Name | Write-Output",
+    "(Get-Acl x).Access.IdentityReference | Select-Object -First 2 | Measure-Object",
+])
+def test_property_read(lay, command):
+    from sandbox.connector import presets
+    from sandbox.safety.blocklist import CommandBlocklist
+
+    policy = presets.build("solo") if "Select-Object" in command else FolderPolicy()
+    result = classify("PowerShell", {"command": command}, policy, lay, cwd=str(lay.root),
+                      blocklist=CommandBlocklist())
+    assert result.verdict == "allow", (command, result.reason_code)
+    assert result.command == command
+    assert classify("Bash", {"command": command}, policy, lay).verdict != "allow"
+
+
+def test_acl_permission_does_not_extend_to_bash(lay):
+    assert classify("Bash", {"command": "Get-Acl x"}, FolderPolicy(), lay).verdict != "allow"

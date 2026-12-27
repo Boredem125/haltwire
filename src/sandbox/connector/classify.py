@@ -40,7 +40,7 @@ from urllib.parse import unquote, urlparse
 
 from sandbox.connector.layout import PRESERVING, PRIVATE_DIRS, FolderLayout
 from sandbox.connector import keyhome, read_deny, runners, shellwords
-from sandbox.connector.policy import _PROTECT_SHELL_PATTERNS, FolderPolicy
+from sandbox.connector.policy import _PROTECT_SHELL_PATTERNS, _PWSH_ACL, FolderPolicy
 from sandbox.fs.containment import is_contained
 
 SANDBOX_MCP_PREFIX = "mcp__sandbox__"
@@ -83,7 +83,7 @@ _AGENT_HOOK_DIRS = (".agents", ".gemini", ".codex")
 # Approver CLI subcommands: approvals come from a human's terminal only.
 _APPROVER_SUBCOMMANDS = frozenset(
     {"approve", "deny", "watch", "grant", "serve", "approve-change", "keys",
-     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt", "badge",
+     "signer", "enroll", "unenroll", "sync", "unfreeze", "ai", "notify", "native-prompt", "badge", "open-question",
      "init", "uninstall", "--preset", "--replace-policy", "--codex-machine", "--adopt-main"}
 )
 # Subcommands of a group that change a check or a review. SEC-25: `policy propose` is half of a
@@ -339,7 +339,7 @@ def _everyday(command: str, shell: str, root: str, cwd: str, policy: FolderPolic
             return not _protected_write(path, layout, base) and not _match_deny_glob(path, layout, globs, base)
 
         def known(part: str, base: str) -> bool:
-            return (command_allowlisted(part, policy.shell.allow_patterns)
+            return (command_allowlisted(part, policy.shell.allow_patterns, shell)
                     and not _outside_root_args(part, shell, root, base, list(policy.read.allow_prefixes)))
 
         return quiet.judge(command, shell=shell, root=root, cwd=cwd or root, groups=policy.shell.quiet,
@@ -356,6 +356,38 @@ def _read_denied(glob: str, trigger: str, **where: str) -> Classification:
     return Classification(
         "deny", trigger, reason=f"this folder's policy keeps the agent from reading it (read.deny_globs: {glob!r})",
         reason_code="READ_DENIED", **where)
+
+
+# Accept one literal read. A pipeline may format the value, never use it as a new path.
+_PROPERTY_READ = re.compile(
+    r"\([ \t]*(?P<read>(?:Get-(?:Acl|Item|ChildItem|Content|Location)|Test-Path|Resolve-Path)"
+    r"(?:[ \t]+-(?:Force|Raw|Path|LiteralPath))*"
+    r"""(?:[ \t]+(?:[a-z0-9_./\\][a-z0-9_./\\-]*|'[a-z0-9_./\\ -]+'|"[a-z0-9_./\\ -]+"))?)"""
+    r"[ \t]*\)(?:\.[a-z_][a-z0-9_]*)+",
+    re.ASCII | re.I,
+)
+_PROPERTY_OUTPUT = re.compile(
+    r"Write-Output|(?:Select-Object|Measure-Object|Sort-Object|Format-Table|Format-List|Out-String)"
+    r"(?:[ \t]+(?:[a-z0-9_]+|-(?:First|Last|Skip|Property|Unique|Line|Word|Descending|AutoSize|Stream)))*",
+    re.ASCII | re.I,
+)
+
+
+def _property_read(command: str, policy: FolderPolicy, blocklist: Any, root: str, cwd: str) -> Classification | None:
+    parts = [part.strip(" \t") for part in command.split("|", 12)]
+    match = _PROPERTY_READ.fullmatch(parts[0])
+    if not match or len(parts) > 12 or not all(_PROPERTY_OUTPUT.fullmatch(p) for p in parts[1:]):
+        return None
+    parts[0] = match["read"]
+    # No part contains parentheses. Judge each as a standalone command under this policy.
+    for part in parts:
+        result = _classify_shell({"command": part}, policy, blocklist, "pwsh", root, cwd)
+        if result.verdict != "allow":
+            result.command = command
+            return result
+        if result.reason_code != "ALLOW":
+            return None
+    return Classification("allow", "shell", reason="read-only property", reason_code="ALLOW", command=command)
 
 
 def _classify_shell(
@@ -381,7 +413,9 @@ def _classify_shell(
                 from sandbox.connector import quiet
 
                 text = quiet.fold_commit_message(command)
-            blocked, why = blocklist.check(text)
+            # $( ) and backticks are left to the parser below. It never allows them: they are
+            # refused if they reach something protected, else a person decides (2e).
+            blocked, why = blocklist.check(text, allow_substitution=True)
             if blocked:
                 return Classification(
                     "deny", "shell", reason=f"blocklisted: {why}",
@@ -419,6 +453,12 @@ def _classify_shell(
     unread = read_deny.command_hit(command, shell, policy.read.deny_globs, root or cwd, cwd or root)
     if unread:
         return _read_denied(unread, "shell", command=command)
+
+    if (shell == "pwsh" and analysis.unresolvable == ["pwsh_syntax"]
+            and not analysis.runners and command.lstrip(" \t").startswith("(")
+            and policy.triggers.shell != "deny"):
+        if result := _property_read(command, policy, blocklist, root, cwd):
+            return result
 
     # 2c2. Everyday commands the folder's template lets run (0.1.9), judged on the parsed
     # words. A test or build tool comes back with session keys: it still escalates here, and
@@ -477,7 +517,7 @@ def _classify_shell(
     # command is safe: no substitution, redirect or expansion, and every
     # `;` `&&` `||` `|` `&` newline separated segment matches the allowlist.
     # An anchored pattern like ^ls\b would otherwise allow `ls && deploy`.
-    if command_allowlisted(command, policy.shell.allow_patterns):
+    if command_allowlisted(command, policy.shell.allow_patterns, shell):
         # SEC-29: the allowlist matches the command word; a path argument that leaves the
         # governed root (or an allowed read prefix) needs a human.
         outside = _outside_root_args(command, shell, root, cwd, list(policy.read.allow_prefixes)) if root else []
@@ -536,11 +576,10 @@ def _classify_write(
 
     # Out-of-folder write → the configured trigger, with the pointer.
     verdict = policy.triggers.write_outside
-    reason = (
-        f"write outside the folder ({target}). "
-        "Use the sandbox MCP tool request_path_access to have the sandbox "
-        "perform the write on your behalf."
-    )
+    reason = f"write outside the folder ({target})."
+    if not layout.external:  # else nobody ran `haltwire init` here, and there is no such tool
+        reason += (" Use the sandbox MCP tool request_path_access to have the sandbox "
+                   "perform the write on your behalf.")
     return Classification(verdict, "write_outside", reason=reason,
                           reason_code="WRITE_OUTSIDE", target_path=target)
 
@@ -760,7 +799,7 @@ def _scan(command: str, *, strip_benign: bool = False) -> tuple[list[tuple[str, 
     return segments, unsafe
 
 
-def command_allowlisted(command: str, allow_patterns: list[str]) -> bool:
+def command_allowlisted(command: str, allow_patterns: list[str], shell: str = "bash") -> bool:
     """True only if the *whole* command is safe to run silently.
 
     No substitution/redirect/expansion, and every segment of a chained command
@@ -773,7 +812,7 @@ def command_allowlisted(command: str, allow_patterns: list[str]) -> bool:
     if unsafe or not segments:
         return False
     for raw, words in segments:
-        if not any(_allow_match(pat, raw) for pat in allow_patterns):
+        if not any(_allow_match(pat, raw) for pat in allow_patterns if shell == "pwsh" or pat != _PWSH_ACL):
             return False
         if not _flags_ok(words):
             return False

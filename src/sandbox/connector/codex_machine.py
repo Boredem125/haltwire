@@ -54,6 +54,14 @@ class MachineInstallError(RuntimeError):
     """The machine-wide hook can't be installed or removed safely."""
 
 
+class OpenPlaceError(MachineInstallError):
+    """An ordinary user owns *path* or can change it."""
+
+    def __init__(self, text: str, path: Path) -> None:
+        super().__init__(text)
+        self.path = path
+
+
 # ---------------------------------------------------------------------------
 # where things live
 # ---------------------------------------------------------------------------
@@ -217,11 +225,11 @@ def check(path, *, ancestor=False):
     if link(path):
         raise MachineInstallError(f"{path} is a link")
     if not _owner_is_admin(path):
-        raise MachineInstallError(f"{path} belongs to an ordinary user")
+        raise OpenPlaceError(f"{path} belongs to an ordinary user", path)
     if _user_can_change(path):
         # Some system ancestors allow creation of siblings, but never replacement.
         if not (ancestor and os.name == "nt" and not _writable_acl(path, 0x500D0040)):
-            raise MachineInstallError(f"ordinary users can change {path}")
+            raise OpenPlaceError(f"ordinary users can change {path}", path)
 
 
 def chain(path):
@@ -249,6 +257,28 @@ def ensure(folder):
     check(folder)
 
 
+def _lock_steps(folder: bool) -> tuple[list[str], ...]:
+    """What icacls has to do, one call each."""
+    inherit = "(OI)(CI)" if folder else ""
+    # /inheritance:r keeps entries that aren't marked as inherited, and Windows Server doesn't
+    # mark all of them. /reset first removes every entry that is not the parent's.
+    return (["/setowner", "*S-1-5-32-544"], ["/reset"],
+            ["/inheritance:r", "/grant:r", f"*S-1-5-32-544:{inherit}F",
+             f"*S-1-5-18:{inherit}F", f"*S-1-5-32-545:{inherit}RX"])
+
+
+def how_to_lock(path: Path) -> list[str]:
+    """The commands with which an administrator does what :func:`_lock` does."""
+    folder = path.is_dir()
+    if sys.platform != "win32":
+        import shlex
+
+        name = shlex.quote(str(path))
+        return [f"sudo chown 0:0 {name}", f"sudo chmod {'755' if folder else '644'} {name}"]
+    # All in quotes: PowerShell reads brackets without them as code.
+    return [" ".join([f'icacls "{path}"', *(f'"{part}"' for part in step)]) for step in _lock_steps(folder)]
+
+
 def _lock(path: Path) -> None:
     """Administrators may change *path*; everyone else may only read it."""
     if sys.platform != "win32":
@@ -256,12 +286,7 @@ def _lock(path: Path) -> None:
         path.chmod(0o755 if path.is_dir() else 0o644)
         return
     icacls = str(_system32() / "icacls.exe")
-    inherit = "(OI)(CI)" if path.is_dir() else ""
-    # /inheritance:r keeps entries that aren't marked as inherited, and Windows Server doesn't
-    # mark all of them. /reset first removes every entry that is not the parent's.
-    for args in (["/setowner", "*S-1-5-32-544"], ["/reset"],
-                 ["/inheritance:r", "/grant:r", f"*S-1-5-32-544:{inherit}F",
-                  f"*S-1-5-18:{inherit}F", f"*S-1-5-32-545:{inherit}RX"]):
+    for args in _lock_steps(path.is_dir()):
         done = subprocess.run([icacls, str(path), *args], capture_output=True, text=True)  # noqa: S603
         if done.returncode != 0:
             raise MachineInstallError(

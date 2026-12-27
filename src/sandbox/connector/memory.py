@@ -1,13 +1,13 @@
 """Remembered decisions — per-session approvals so a human isn't re-prompted.
 
-Stored in ``.sandbox/state/remembered.json``, one list of entries per *agent*
+Stored in ``remembered.json`` in the key home (``FolderLayout.consent_dir``), one list of entries per *agent*
 session id (the ``session_id`` the agent sends with each hook call). An approval
 remembered for one agent session never applies to another one, even in the same
 folder. This is deliberately *not* persistent: persistent grants belong in
 ``policy.json`` allowlists, which are versioned and signed.
 
-Files written before 0.1.7 were keyed to the folder, not to an agent session.
-Their entries are ignored, so the worst case after an upgrade is one more prompt.
+Files written before 0.1.7 were keyed to the folder, not to an agent session, and before
+0.2.0 the file was in the project. Their entries are ignored, so the worst case after an upgrade is one more prompt.
 
 Scopes:
 
@@ -142,14 +142,16 @@ def session_refusal(rec: dict[str, Any]) -> str | None:
 class DecisionMemory:
     """Load/query/record remembered decisions for one agent session."""
 
-    def __init__(self, path: str | Path, session_id: str) -> None:
-        self.path = Path(path)
+    def __init__(self, path: str | Path | None, session_id: str) -> None:
+        self.path = Path(path) if path else None  # None: no usable key home, so nothing is remembered
         self.session_id = session_id or "default"
         self._entries: list[dict[str, Any]] = (
             self._load_all().get(self.session_id, {}).get("entries", []))
 
     def _load_all(self) -> dict[str, dict[str, Any]]:
         """Every session's block; {} for a missing, broken or pre-0.1.7 file."""
+        if self.path is None:
+            return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -170,8 +172,12 @@ class DecisionMemory:
         self._write(sessions)
 
     def _write(self, sessions: dict[str, dict[str, Any]]) -> None:
+        if self.path is None:
+            if sessions:
+                raise OSError("the key home is not usable")
+            return
         newest = sorted(sessions.items(), key=lambda kv: _updated(kv[1]), reverse=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
         tmp.write_text(json.dumps({"schema": 2, "sessions": dict(newest[:MAX_SESSIONS])}, indent=2),
                        encoding="utf-8")
@@ -231,6 +237,16 @@ class DecisionMemory:
 
     def entries(self) -> list[dict[str, Any]]:
         return list(self._entries)
+
+
+def forget_folder(layout: Any) -> None:
+    """Forget the answers of every agent session in this folder, also of the sessions that the
+    machine-wide hook started: each of those has its own file."""
+    if layout.remembered is None:
+        return
+    sessions = layout.state_dir / "sessions" if layout.external else layout.consent_dir
+    for path in (layout.remembered, *sessions.glob("*/remembered.json")):
+        DecisionMemory(path, "").forget_every_session()
 
 
 def _updated(block: dict[str, Any]) -> float:

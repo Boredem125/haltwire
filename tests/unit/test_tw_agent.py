@@ -954,7 +954,11 @@ class TestSocketRunner:
         import threading
         import json as json_mod
 
-        sock_path = str(tmp_path / "runner.sock")
+        # The Mac temp directory alone can consume most of sun_path.
+        monkeypatch.chdir(tmp_path)
+        sock_path = "runner.sock"
+
+        assert len(os.fsencode(sock_path)) < 104
 
         # Fake socket server that echoes back
         def serve():

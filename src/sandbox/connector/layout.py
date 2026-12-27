@@ -5,6 +5,7 @@ approver, and the tests never disagree about where something lives.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from pathlib import Path
@@ -156,8 +157,25 @@ class FolderLayout:
         return self.state_dir / "known_files.json"
 
     @property
-    def remembered(self) -> Path:
-        return self.session_dir / "remembered.json"
+    def consent_dir(self) -> Path | None:
+        """What a person agreed to, and the open questions that lead to it. Never in the project:
+        code of the project that already runs could add to it there. Automatic storage is in the key
+        home anyway. None without a usable key home: then nothing is remembered."""
+        if self.external:
+            return self.session_dir
+        from sandbox.connector import keyhome
+
+        home = keyhome.key_home_root()
+        if home is None or keyhome._inside(home, self.root) or keyhome._inside(self.root, home):
+            return None
+        name = hashlib.sha256(os.path.normcase(self.base).encode("utf-8", "surrogatepass")).hexdigest()
+        folder = home / "consent" / name
+        return folder / self.pin["generation"] if self.pin else folder
+
+    @property
+    def remembered(self) -> Path | None:
+        folder = self.consent_dir
+        return folder / "remembered.json" if folder else None
 
     @property
     def quarantine_flag(self) -> Path:

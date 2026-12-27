@@ -143,6 +143,32 @@ def test_lost_worktree_freezes_group(root, monkeypatch, kind):
     assert not tree.exists()
 
 
+@pytest.mark.parametrize("kind", ["PostToolUse", "PostToolUseFailure"])
+def test_a_call_from_before_the_installation_is_no_damage(root, kind):
+    """Claude Code turns new hooks on in open sessions too, even while a command runs. The end of
+    that command belongs to a session haltwire never saw. An exception would ask for a repair."""
+    answer = decide("claude", event(root, kind, tool_response={"stdout": "ok"}))
+    assert "decision" not in answer
+    note = answer["hookSpecificOutput"]
+    assert note["hookEventName"] == kind
+    assert "not checked" in note["additionalContext"] and "repair" not in note["additionalContext"]
+    # The next call opens the session as usual.
+    decide("claude", event(root))
+    assert decide("claude", event(root, kind, tool_response={"stdout": "ok"})) == {}
+
+
+@pytest.mark.parametrize("left", [".scan", ".json"])
+def test_a_session_with_half_its_pin_is_damage(root, left):
+    layout = start(root)
+    pins = keyhome.key_home_root() / "sessions"
+    for suffix in {".scan", ".json"} - {left}:
+        (pins / (layout.pin["key"] + suffix)).unlink()
+    if left == ".json":
+        (pins / (layout.pin["key"] + ".json")).write_text("{}")
+    with pytest.raises(workspace.WorkspaceError):
+        decide("claude", event(root, "PostToolUse", tool_response={"stdout": "ok"}))
+
+
 def test_worktree_change_journal(root, monkeypatch):
     main = repo(root / "main")
     tree = add(main, "tree")

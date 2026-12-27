@@ -12,13 +12,14 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-from sandbox.broker.privilege_broker import PrivilegeBroker
+from sandbox.broker.privilege_broker import PrivilegeBroker, own_console
 from sandbox.connector.layout import FolderLayout, command_cwd
 
 # Provenance fields carried from the claimed request into the done-record so the
@@ -88,6 +89,57 @@ def _refusal_record(
     if record.get("script"):
         result["script"] = record["script"]
     return result
+
+
+_CLIXML_HEAD = re.compile(r"#< CLIXML\r?\n<Objs [^<>]{0,200}>")
+# A progress record in exactly the form PowerShell writes, so nothing else can hide in one. No part of
+# this can match in two ways: a hostile text costs no more time than an ordinary one.
+_CLIXML_PART = re.compile(
+    r'<S S="(?:Error|Warning|Verbose|Debug|Information)">(?P<text>[^<]*)</S>'
+    r'|<Obj S="progress" RefId="[0-9]+">'
+    r'(?:<TN RefId="[0-9]+"><T>[^<]*\.PSCustomObject</T><T>System\.Object</T></TN>|<TNRef RefId="[0-9]+" />)'
+    r'<MS><I64 N="SourceId">-?[0-9]+</I64><PR N="Record"><AV>(?P<activity>[^<]*)</AV><AI>-?[0-9]+</AI><Nil />'
+    r'<PI>-?[0-9]+</PI><PC>-?[0-9]+</PC><T>[A-Za-z]+</T><SR>-?[0-9]+</SR><SD>[^<]*</SD></PR></MS></Obj>', re.I)
+_CLIXML_MOST = 1_000_000  # characters
+
+
+def plain_stderr(text: str) -> str:
+    """The error output of PowerShell as text. With -EncodedCommand it writes XML, also for the progress
+    of loading a module, which is no error. What isn't understood completely stays as it is."""
+    if len(text) > _CLIXML_MOST:
+        return text
+    out, at = [], 0
+    while (start := text.find("#< CLIXML", at)) >= 0:
+        out.append(text[at:start])
+        end = text.find("</Objs>", start)
+        if end < 0:
+            at = start
+            break
+        head = _CLIXML_HEAD.match(text, start) if start == 0 or text[start - 1] == "\n" else None
+        plain = _clixml_text(text, head.end(), end) if head else None
+        at = end + len("</Objs>")
+        out.append(text[start:at] if plain is None else plain)
+    return "".join(out) + text[at:]
+
+
+def _clixml_text(text: str, at: int, end: int) -> str | None:
+    import html
+
+    lines, seen = [], set()
+    while at < end:
+        part = _CLIXML_PART.match(text, at, end)
+        if part is None:
+            return None
+        at = part.end()
+        raw = part["text"] if part["text"] is not None else part["activity"]
+        line = re.sub("_x([0-9A-Fa-f]{4})_", lambda code: chr(int(code[1], 16)), html.unescape(raw))
+        if part["text"] is None:
+            if line in seen or line == "Preparing modules for first use.":
+                continue
+            seen.add(line)
+            line = f"Progress: {line}"
+        lines.append(line if line.endswith("\n") else line + "\n")
+    return "".join(lines).replace("\r\n", "\n")
 
 
 class FolderBroker:
@@ -260,7 +312,6 @@ class FolderBroker:
                 actual_sha = ""
                 if "SCRIPT_CHANGED" in err_msg:
                     # Extract actual hash if present
-                    import re
                     m = re.search(r"got sha256=(\w+)", err_msg)
                     if m:
                         actual_sha = m.group(1)
@@ -285,7 +336,7 @@ class FolderBroker:
             check()
             return subprocess.run(
                 argv_exec, shell=False, capture_output=True, text=True,
-                timeout=self._exec_timeout, cwd=exec_cwd, env=clean_env,
+                timeout=self._exec_timeout, cwd=exec_cwd, env=clean_env, **own_console(),
             )
 
         try:
@@ -293,6 +344,8 @@ class FolderBroker:
             exit_code = proc_result.returncode
             stdout = proc_result.stdout
             stderr = proc_result.stderr
+            if tool_name == "PowerShell":
+                stderr = plain_stderr(stderr)
             state = "executed"
         except (ValueError, RuntimeError, KeyError, TypeError) as exc:
             return _refusal_record(record, reviewer_id, "STALE_APPROVAL", str(exc))

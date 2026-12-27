@@ -984,7 +984,7 @@ def replace(layout: FolderLayout, new_policy: FolderPolicy, reviewer: str, reaso
     person has a say: a managed folder, or one with more than one pinned reviewer.
     """
     from sandbox.connector import keyhome
-    from sandbox.connector.memory import DecisionMemory
+    from sandbox.connector.memory import forget_folder
 
     try:
         from sandbox.connector.sync.state import is_managed
@@ -1002,7 +1002,7 @@ def replace(layout: FolderLayout, new_policy: FolderPolicy, reviewer: str, reaso
     # Signed and logged first: if that fails, the old policy stays in force.
     entry = _accept(layout, FOLDER, new_policy.model_dump(), by=reviewer, reason=reason, how="replaced")
     save_policy(new_policy, layout.policy_file)
-    DecisionMemory(layout.remembered, "").forget_every_session()
+    forget_folder(layout)
     return entry
 
 

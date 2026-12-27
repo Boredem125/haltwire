@@ -157,14 +157,20 @@ fields=$(session=$session awk "$json"'
         if (val["/preset"] == "") val["/preset"] = "custom"
         else if (val["/preset"] !~ /^(solo|team|strict)$/) bad = 1
         if (val["/blocked"] !~ /^(0|[1-9][0-9]*)$/ || length(val["/blocked"]) > 6) bad = 1
+        if (seen["/wait_seconds"]) {
+            need("/wait_seconds", "other")
+            if (val["/wait_seconds"] !~ /^(0|[1-9][0-9]?)$/ || val["/wait_seconds"] + 0 > 55) bad = 1
+        } else val["/wait_seconds"] = 55
         if (val["/updated"] !~ /^[0-9]+([.][0-9]+)?$/ || val["/updated"] + 0 > ENVIRON["now"] + 300 || val["/updated"] < 100000000) bad = 1
         if (val["/root"] !~ /^\/./ || val["/pending_dir"] !~ /^\/./ || val["/hook_file"] !~ /^\/./) bad = 1
         if (length(val["/hook_marker"]) < 8) bad = 1
         if (bad) exit 1
+        print val["/wait_seconds"]
         print val["/root"]; print val["/preset"]; print val["/blocked"]; print val["/pending_dir"]
         print val["/hook_file"]; print val["/hook_marker"]; printf "%s", flags
     }' "$file") || unknown
 {
+    IFS= read -r limit
     IFS= read -r root; IFS= read -r preset; IFS= read -r blocked; IFS= read -r pending
     IFS= read -r hook_file; IFS= read -r hook_marker
 } <<EOF
@@ -197,7 +203,7 @@ marker=$hook_marker awk "$json"'
 # --- frozen when any flag exists, whatever is in it ---------------------------------------
 frozen=''
 unsure=''
-skip=6
+skip=7
 while IFS= read -r flag; do
     if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
     if [ -e "$flag" ] || [ -L "$flag" ]; then frozen=yes; break; fi
@@ -219,37 +225,39 @@ fi
 waiting=''
 for try in 1 2 3; do
     set -- "$pending"/*.json
-    if [ ! -e "$1" ] && [ ! -L "$1" ]; then waiting=none; break; fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then set --; waiting=none; break; fi
     # A question answered while this runs is gone: look again.
-    waiting=$(awk '
+    waiting=$(awk -v limit="$limit" '
         BEGIN {
             now = ENVIRON["now"]; oldest = now
             for (i = 1; i < ARGC; i++) {
-                lines = made = 0; last = ""
+                lines = made = retry = 0; last = ""
                 while ((got = (getline line < ARGV[i])) > 0) {
                     if (++lines == 1 && line !~ /^[{]/) exit 1
+                    if (line ~ /^  "kind": "tool_call",?\r?$/) retry = 1
                     if (line ~ /^  "created_at": [0-9]+([.][0-9]+)?,?\r?$/) {
                         made++
                         gsub(/[^0-9.]/, "", line)
                         if (line + 0 > now + 5 || line + 0 < 100000000) exit 1
-                        if (line + 0 < oldest) oldest = line + 0
+                        created = line + 0
                     }
                     if (line ~ /[^ \t\r]/) last = line
                 }
                 close(ARGV[i])
                 if (got < 0 || made != 1 || last !~ /[}][ \t\r]*$/) exit 1
+                if (!retry && limit > 0 && now - created < limit) {
+                    live = 1
+                    if (created < oldest) oldest = created
+                }
             }
-            s = int(now - oldest); d = int(s / 86400); h = int(s / 3600) % 24; m = int(s / 60) % 60
-            if (d) printf "%dd %02dh", d, h
-            else if (h) printf "%dh %02dm", h, m
-            else if (m) printf "%dm %02ds", m, s % 60
-            else printf "%ds", s
+            if (live) printf "%ds", int(now - oldest)
+            else print "none"
         }' "$@" 2>/dev/null) && break
     waiting=''
 done
 case $waiting in
     '') unknown ;;
-    none) printf '\033[32m[FLINCH %s]\033[0m 0 pending \302\267 %s blocked\n' "$preset" "$blocked" ;;
+    none) printf '\033[32m[FLINCH %s]\033[0m %s pending \302\267 %s blocked\n' "$preset" "$#" "$blocked" ;;
     *)
         # Two frames: they change every two seconds, the refreshInterval above.
         style='1;38;5;214'

@@ -27,6 +27,13 @@ _PROTECT_WRITE_GLOBS = (".sandbox/**", ".git/**", ".mcp.json", ".claude/settings
 _PROTECT_SHELL_PATTERNS = (r"\.sandbox",)
 
 
+# A single literal ACL path. Only PowerShell has this cmdlet.
+_PWSH_ACL = (
+    r"""^(?ai:get-acl)[ \t]+(?:(?ai:-literalpath|-path)[ \t]+)?"""
+    r"""(?:[A-Za-z0-9_./\\][A-Za-z0-9_./\\-]*|'[A-Za-z0-9_./\\ -]+'|"[A-Za-z0-9_./\\ -]+")$"""
+)
+
+
 class ShellPolicy(BaseModel):
     allow_patterns: list[str] = Field(
         default_factory=lambda: [
@@ -38,6 +45,7 @@ class ShellPolicy(BaseModel):
             # redirect, every chained segment allowlisted, paths outside the folder held.
             r"^(?i:get-childitem|gci|get-content|gc|get-location|gl|get-item|gi|"
             r"test-path|resolve-path|write-output|where\.exe)(\s|$)",
+            _PWSH_ACL,
             # Version and installed-package queries; nothing is installed, run or fetched.
             r"^(?i:python3?|py|node|pip3?|uv)\s+(--version|-V)$",
             # `pip` only (its console script does not import from the folder; `python -m pip`
@@ -410,6 +418,15 @@ class FolderPolicy(BaseModel):
         for p in _PROTECT_SHELL_PATTERNS:
             if p not in self.shell.deny_patterns:
                 self.shell.deny_patterns.append(p)
+
+
+# The hook waits at most this long for an answer, whatever the policy says.
+HOOK_WAIT_CAP = 55
+
+
+def hook_wait_seconds(policy: dict) -> int:
+    seconds = policy.get("escalation_timeout_seconds", HOOK_WAIT_CAP)
+    return max(0, min(int(seconds), HOOK_WAIT_CAP))
 
 
 def default_policy() -> FolderPolicy:

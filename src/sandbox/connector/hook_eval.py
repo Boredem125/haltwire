@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.connector.layout import FolderLayout, resolve_cwd
-from sandbox.connector.policy import FolderPolicy, load_policy
+from sandbox.connector.policy import HOOK_WAIT_CAP, FolderPolicy, load_policy
 from sandbox.connector.queue import EscalationQueue
 
 _SHELL_TOOLS = {"Bash", "PowerShell"}
@@ -178,12 +178,15 @@ def _format_approved(rec: dict[str, Any]) -> str:
     rid = rec.get("request_id", "")
     stdout = rec.get("stdout", "") or "(empty)"
     stderr = rec.get("stderr", "") or "(empty)"
+    code = rec.get("exit_code")
+    done = "DONE" if code == 0 else f"RUN, exit code {code}"
     return (
-        "SANDBOX: this command required privilege, so YOU did not run it. "
-        "A human approved it and the sandbox executed it outside the folder "
-        "on your behalf. The result is authoritative — do not retry.\n\n"
+        # Claude Code labels everything a hook hands over "error".
+        f"SANDBOX: APPROVED AND {done}. This is the result, not an error. "
+        "A human approved this command and the sandbox ran it for you, outside the folder. "
+        "The result is authoritative — do not retry.\n\n"
         f"$ {cmd}\n(cwd: {cwd}, approved by {reviewer}, request {rid})\n"
-        f"exit_code: {rec.get('exit_code')}\n"
+        f"exit_code: {code}\n"
         f"--- STDOUT ---\n{stdout}\n\n"
         f"--- STDERR ---\n{stderr}\n\n"
         "Continue with the next step."
@@ -197,9 +200,17 @@ def _format_denied(rec: dict[str, Any]) -> str:
     )
 
 
-def _format_pending(request_id: str, reason_code: str = "", detail: str = "") -> str:
+def _format_pending(request_id: str, reason_code: str = "", detail: str = "",
+                    layout: FolderLayout | None = None) -> str:
     prefix = f"SANDBOX [{reason_code}]: " if reason_code else "SANDBOX: "
     detail_line = f" ({detail})" if detail else ""
+    if layout is not None and layout.external:
+        return (
+            f"{prefix}escalated as request {request_id}{detail_line} — no human decision yet. "
+            "Tell the user that you will run the command once more, and that they should then approve it "
+            "within 55 seconds in another terminal with `haltwire watch --all`, not in this window. "
+            "The approved result is returned to you directly."
+        )
     return (
         f"{prefix}escalated as request {request_id}{detail_line} — no human decision yet. "
         "Ask the user to approve it in their `haltwire watch` terminal, then "
@@ -1216,7 +1227,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
             "command": result.command, "target": result.target_path,
             "identity": identity.to_dict(), "risk": result.risk,
         })
-        return _pre_output("deny", _format_policy_deny(result))
+        return _pre_output("deny", _format_policy_deny(result, layout))
 
     # verdict == "escalate"
     if result.trigger == "shell":
@@ -1254,7 +1265,7 @@ async def pre_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[st
         "reason_code": result.reason_code, "identity": identity.to_dict(),
         "target": result.target_path, "risk": result.risk, "requires_dual": result.requires_dual,
     })
-    return _pre_output("deny", _format_escalate_redirect(result))
+    return _pre_output("deny", _format_escalate_redirect(result, layout))
 
 
 def _session_keys(
@@ -1508,7 +1519,9 @@ def _govern_tool_call(
     return _pre_output("deny", (
         f"SANDBOX [{reason_code}]: this {tool_name} call needs human approval: {why}. "
         f"Request {request_id} is waiting for an approver. Once it is approved, retry exactly the "
-        f"same call (same arguments); it will be allowed once. Use check_request to see its status."
+        f"same call (same arguments); it will be allowed once."
+        + (" The user approves it in another terminal with `haltwire watch --all`." if layout.external
+           else " Use check_request to see its status.")
     ))
 
 
@@ -1562,6 +1575,25 @@ def _approver_reason(tool_input: dict[str, Any], result: Any) -> str:
     return base
 
 
+def _native_activity(layout: FolderLayout, record: dict[str, Any]) -> None:
+    try:
+        action = {
+            "native_prompt_shown": "ASKED",
+            "native_prompt_ran": "APPROVED",
+            "native_prompt_not_run": "no result seen",
+        }.get(record.get("event"))
+        if action:
+            subject = record.get("command") or record.get("target") or record.get("tool") or ""
+            marker = record.get("tool_use_id")
+            call = getattr(layout, "hook_call", None)
+            if call and record["event"] != "native_prompt_not_run":
+                marker = call.request_id
+            line = f"{action}  {marker}  [Claude window]  {subject}"
+            EscalationQueue(layout)._activity(" ".join(line.splitlines()))
+    except Exception:  # noqa: BLE001 - the activity log never decides a call
+        pass
+
+
 def _audit_strict(layout: FolderLayout, session_id: str, record: dict[str, Any]) -> bool:
     return _once(layout, ["strict", record], lambda: _append_strict(layout, session_id, record))
 
@@ -1578,6 +1610,7 @@ def _append_strict(layout: FolderLayout, session_id: str, record: dict[str, Any]
         if scrub.enabled(layout):
             scrub.scrub_fields(record, scrub.AUDIT_FIELDS)
         FolderAudit(layout.audit_dir, session_id).append(record)
+        _native_activity(layout, record)
     except Exception:  # noqa: BLE001
         return False
     return True
@@ -1628,6 +1661,7 @@ def _append_audit(layout: FolderLayout, session_id: str, record: dict[str, Any])
         if scrub.enabled(layout):
             scrub.scrub_fields(record, scrub.AUDIT_FIELDS)
         FolderAudit(layout.audit_dir, session_id).append(record)
+        _native_activity(layout, record)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -1830,12 +1864,12 @@ async def _escalate_shell(
         "identity": ident_dict, "risk": result.risk, "requires_dual": result.requires_dual,
     })
 
-    block_seconds = min(policy.escalation_timeout_seconds, 55)
+    block_seconds = min(policy.escalation_timeout_seconds, HOOK_WAIT_CAP)
     done = await queue.wait(request_id, timeout=block_seconds)
 
     if done is None:
         _pd = result.metadata.get("_pending_detail", "")
-        return _pre_output("deny", _format_pending(request_id, result.reason_code, _pd))
+        return _pre_output("deny", _format_pending(request_id, result.reason_code, _pd, layout))
 
     state = done.get("state") or done.get("decision")
     _audit(layout, session_id, {
@@ -1892,11 +1926,11 @@ async def _escalate_shell(
     )
 
 
-def _format_policy_deny(result: Any) -> str:
+def _format_policy_deny(result: Any, layout: FolderLayout) -> str:
     risk = result.risk or {}
     score = risk.get("score")
     risk_line = f" (risk {score}/100)" if score is not None else ""
-    recommended = _recommended_action(result.reason_code)
+    recommended = _recommended_action(result.reason_code, layout)
     return (
         f"SANDBOX DENIED [{result.reason_code or result.trigger or 'policy'}]"
         f"{risk_line}: {result.reason} {recommended}"
@@ -1919,28 +1953,34 @@ def _safe_marker_id(tool_use_id: str) -> str | None:
     return tool_use_id
 
 
-def _marker_dir(layout: FolderLayout) -> Path:
-    return layout.session_dir / "native_prompt_markers"
+def _marker_dir(layout: FolderLayout) -> Path | None:
+    folder = layout.consent_dir
+    return folder / "native_prompt_markers" if folder else None
 
 
 def _write_marker(
     layout: FolderLayout, tool_use_id: str, prompt_id: str, session_id: str,
     agent_session: str = "", session_keys: list[str] | None = None,
+    pop_up: dict[str, Any] | None = None,
 ) -> bool:
     """Note that this call was sent as "ask". *session_id* is the folder's audit
-    session; *agent_session* is the agent that was asked. True if written."""
+    session; *agent_session* is the agent that was asked; *pop_up* is what a pop-up
+    says when nobody answers. True if written."""
     safe = _safe_marker_id(tool_use_id)
     if safe is None:
         return False
     d = _marker_dir(layout)
+    if d is None:
+        return False
     try:
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
         (d / f"{safe}.json").write_text(json.dumps({
             "tool_use_id": tool_use_id,
             "prompt_id": prompt_id,
             "session_id": session_id,
             "agent_session": agent_session,
             "session_keys": session_keys or [],
+            "pop_up": pop_up,
             "ts": time.time(),
         }), encoding="utf-8")
         return True
@@ -1950,9 +1990,10 @@ def _write_marker(
 
 def _read_marker(layout: FolderLayout, tool_use_id: str) -> dict[str, Any] | None:
     safe = _safe_marker_id(tool_use_id)
-    if safe is None:
+    d = _marker_dir(layout)
+    if safe is None or d is None:
         return None
-    marker = _marker_dir(layout) / f"{safe}.json"
+    marker = d / f"{safe}.json"
     try:
         return json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1961,13 +2002,30 @@ def _read_marker(layout: FolderLayout, tool_use_id: str) -> dict[str, Any] | Non
 
 def _remove_marker(layout: FolderLayout, tool_use_id: str) -> bool:
     safe = _safe_marker_id(tool_use_id)
-    if safe is None:
+    d = _marker_dir(layout)
+    if safe is None or d is None:
+        return False
+    return _delete_marker(d / f"{safe}.json")
+
+
+def _delete_marker(marker: Path) -> bool:
+    """True for the one hook that took it away. Windows refuses while another hook reads the file, and
+    giving up then would lose the record that the call ran."""
+    for _ in range(50):
+        try:
+            marker.unlink()
+            break
+        except PermissionError:
+            time.sleep(0.02)
+        except OSError:
+            return False
+    else:
         return False
     try:
-        (_marker_dir(layout) / f"{safe}.json").unlink()
-        return True
+        marker.with_suffix(".told").unlink()
     except OSError:
-        return False
+        pass
+    return True
 
 
 def _try_native_prompt(
@@ -2025,7 +2083,7 @@ def _try_native_prompt(
     score = (result.risk or {}).get("score")
     if score is not None:
         reason += f" Risk {score}/100."
-    reason += " If you say yes, Claude runs it itself"
+    reason += " Answer here, not in haltwire watch. If you say yes, Claude runs it itself"
     reason += (f", and you are not asked again about {', '.join(f'`{k}`' for k in session_keys)} in this "
                "session." if session_keys else ".")
 
@@ -2043,27 +2101,89 @@ def _try_native_prompt(
     def show():
         call = getattr(layout, "hook_call", None)
         marker = call.request_id if call else tool_use_id
-        _write_marker(layout, marker, str(payload.get("prompt_id") or ""), session_id,
-                      str(payload.get("session_id") or ""), session_keys)
-        _notify_prompt(layout, result, tool_name, ident)
+        pop_up = {
+            "command": result.command, "path": result.target_path, "url": result.host,
+            "tool_name": tool_name, "reason_code": result.reason_code, "identity": ident,
+            "asked_in": str(payload.get("session_id") or ""),
+        }
+        written = _write_marker(layout, marker, str(payload.get("prompt_id") or ""), session_id,
+                                str(payload.get("session_id") or ""), session_keys, pop_up)
+        if not written or not _hears_reminders(layout):
+            _notify_prompt(layout, pop_up)
 
     _once(layout, "native", show)
     return _pre_output("ask", reason)
 
 
-def _notify_prompt(layout, result, tool_name, ident):
+def _notify_prompt(layout, pop_up, waiting=1) -> bool:
     try:
         from sandbox.connector.notify import notify_wait
 
-        notify_wait(layout, {
-            "command": result.command, "path": result.target_path, "url": result.host,
-            "tool_name": tool_name, "reason_code": result.reason_code, "identity": ident,
-        }, where="agent")
+        return bool(notify_wait(layout, pop_up, where="agent", waiting=waiting))
     except Exception:  # noqa: BLE001 - a pop-up never affects the decision
-        pass
+        return False
 
 
-def _recommended_action(reason_code: str) -> str:
+def _hears_reminders(layout: FolderLayout) -> bool:
+    """Is Claude's Notification hook connected to haltwire? A project from before 0.2.0 has none until
+    the next `haltwire init`: then the pop-up has to come at once, or it never comes."""
+    if layout.pin:
+        return True
+    from sandbox.connector.install import _MARKER, _SETTINGS_CANDIDATES
+
+    for name in _SETTINGS_CANDIDATES:
+        try:
+            entries = json.loads((layout.root / name).read_text(encoding="utf-8"))["hooks"]["Notification"]
+            if any(entry.get(_MARKER) for entry in entries):
+                return True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return False
+
+
+def remind(payload: dict[str, Any], layout: FolderLayout) -> None:
+    """Claude Code says that a permission question is still open. If haltwire asked it, show a pop-up.
+
+    Claude does not say which question it is. With several open ones the oldest comes first."""
+    if payload.get("notification_type") != "permission_prompt":
+        return
+    waiting = []
+    d = _marker_dir(layout)
+    for file in d.glob("*.json") if d else ():
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+            if (data["agent_session"] == str(payload.get("session_id") or "")
+                    and data["prompt_id"] == str(payload.get("prompt_id") or data["prompt_id"])
+                    and isinstance(data["pop_up"], dict)):
+                waiting.append((file.with_suffix(".told").exists(), float(data["ts"]), str(file), data["pop_up"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    if not waiting:
+        return
+    told, _, name, pop_up = min(waiting, key=lambda item: item[:3])
+    if told:
+        return
+    note = Path(name).with_suffix(".told")  # the marker itself is only for the hook after the call
+    try:
+        note.touch(exist_ok=False)
+    except OSError:
+        return  # another hook was faster
+    if not _notify_prompt(layout, pop_up, len(waiting)) or not Path(name).exists():
+        note.unlink(missing_ok=True)
+
+
+# Without `haltwire init` in the project no haltwire MCP server is configured, so no message may
+# send the agent to one of its tools.
+_ASK_THE_USER = {
+    "WRITE_OUTSIDE": "Ask the user to make this change, or to start a session in that folder.",
+    "NETWORK": "Ask the user to open it, or to allow this host.",
+    "DATA_CLASS": "Ask the user for what you need from it.",
+}
+
+
+def _recommended_action(reason_code: str, layout: FolderLayout) -> str:
+    if layout.external and reason_code in _ASK_THE_USER:
+        return _ASK_THE_USER[reason_code]
     return {
         "WRITE_OUTSIDE": "Use the sandbox MCP tool request_path_access instead.",
         "WRITE_PROTECTED": "This path is protected and cannot be written.",
@@ -2075,7 +2195,18 @@ def _recommended_action(reason_code: str) -> str:
     }.get(reason_code, "Choose a different approach.")
 
 
-def _format_escalate_redirect(result: Any) -> str:
+def _format_escalate_redirect(result: Any, layout: FolderLayout) -> str:
+    if layout.external:
+        what = {"network": f"direct network access to {result.metadata.get('url') or result.host or 'the URL'} "
+                           "is gated",
+                "write_outside": f"writing to {result.target_path} is outside the folder"}.get(
+                    result.trigger, "this call can't be approved here")
+        code = "DATA_CLASS" if result.reason_code == "DATA_CLASS" else {
+            "network": "NETWORK", "write_outside": "WRITE_OUTSIDE"}.get(result.trigger, "DATA_CLASS")
+        label = "data classification" if code == "DATA_CLASS" and result.reason_code == code else result.trigger
+        if result.reason_code == "DATA_CLASS":
+            what = result.reason
+        return f"SANDBOX [{label}]: {what}. {_ASK_THE_USER[code]}"
     if result.reason_code == "DATA_CLASS":
         return (
             f"SANDBOX [data classification]: {result.reason}. A human must approve this: use "
@@ -2140,6 +2271,19 @@ def session_start_context(layout: FolderLayout, session_id: str | None = None) -
         ensure_runtime_excludes(layout, session_id=session_id)
     policy = load_policy(layout.policy_file)
     t = policy.triggers
+    tools = (
+        "No sandbox MCP tools are set up in this project. If a call needs approval, just make it: "
+        "haltwire asks the user, here or in another terminal with `haltwire watch --all`.\n\n"
+    ) if layout.external else (
+        "Sandbox MCP tools available to you (prefix mcp__sandbox__):\n"
+        "- run_privileged(command, reason): request a privileged shell command; "
+        "a human approves and you get the output.\n"
+        "- request_path_access(path, mode, reason, content): read/write a file "
+        "OUTSIDE this folder; the sandbox performs it for you.\n"
+        "- fetch_url(url, reason): fetch a URL through the sandbox.\n"
+        "- check_request(request_id): retrieve the outcome of a pending escalation.\n"
+        "- sandbox_status(): see the current policy and pending requests.\n\n"
+    )
     return (
         "SANDBOX CONNECTOR ACTIVE in this folder.\n\n"
         "A human-in-the-loop sandbox mediates privileged access here. When you "
@@ -2153,14 +2297,7 @@ def session_start_context(layout: FolderLayout, session_id: str | None = None) -
         f"- Writes outside this folder: {t.write_outside}\n"
         f"- Network (WebFetch/WebSearch): {t.network}\n"
         f"- Reads outside this folder: {t.read_outside}\n\n"
-        "Sandbox MCP tools available to you (prefix mcp__sandbox__):\n"
-        "- run_privileged(command, reason): request a privileged shell command; "
-        "a human approves and you get the output.\n"
-        "- request_path_access(path, mode, reason, content): read/write a file "
-        "OUTSIDE this folder; the sandbox performs it for you.\n"
-        "- fetch_url(url, reason): fetch a URL through the sandbox.\n"
-        "- check_request(request_id): retrieve the outcome of a pending escalation.\n"
-        "- sandbox_status(): see the current policy and pending requests.\n\n"
+        f"{tools}"
         "Writing to .sandbox/ is always blocked — do not attempt it."
     )
 
@@ -2251,6 +2388,9 @@ async def post_tool_use(payload: dict[str, Any], layout: FolderLayout) -> dict[s
         raise
     if layout.pin:
         payload = {**payload, "session_id": layout.consent}
+    if payload.get("hook_event_name") == "Notification":
+        remind(payload, layout)
+        return {}
     # A failed call sends its output as `error`. Give it the shape of a normal
     # response, so the same canary scan and change detection cover it.
     failed = payload.get("hook_event_name") == "PostToolUseFailure"
@@ -2641,7 +2781,7 @@ def _check_stale_markers(
     of other agent sessions are left alone: their question may still be open.
     """
     d = _marker_dir(layout)
-    if not agent_session or not current_prompt_id or not d.is_dir():
+    if not agent_session or not current_prompt_id or d is None or not d.is_dir():
         return
     for f in list(d.glob("*.json")):
         try:
@@ -2651,9 +2791,7 @@ def _check_stale_markers(
         if (data.get("agent_session") != agent_session
                 or data.get("prompt_id") in ("", None, current_prompt_id)):
             continue
-        try:
-            f.unlink()  # first, so two hooks can't both record it
-        except OSError:
+        if not _delete_marker(f):  # first, so two hooks can't both record it
             continue
         _audit(layout, session_id, {
             "event": "native_prompt_not_run", "tool_use_id": data.get("tool_use_id", ""),

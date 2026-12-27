@@ -33,6 +33,31 @@ def command(*args, action="init", ok=True):
     return out.output
 
 
+def test_claude_shapes():
+    from .test_s3_repair import FOREIGN_CLAUDE, foreign_claude
+
+    command("--only", "claude")
+    current = json.loads(mi.dropin().read_bytes())
+    assert list(current["hooks"]) == ["SessionStart", "PreToolUse", "UserPromptSubmit", "PostToolUse",
+                                      "PostToolUseFailure", "Notification"]
+    assert mi.owned(current)
+    assert [case for case in FOREIGN_CLAUDE if mi.owned(foreign_claude(current, case))] == []
+
+
+@pytest.mark.parametrize("action", ["init", "uninstall"])
+def test_claude_shapes_legacy(action):
+    command("--only", "claude")
+    data = json.loads(mi.dropin().read_bytes())
+    del data["hooks"]["Notification"]
+    mi.dropin().write_bytes(json.dumps(data).encode())
+    assert state.claude() == "locked"
+    command("--only", "claude", action=action)
+    if action == "init":
+        assert tuple(json.loads(mi.dropin().read_bytes())["hooks"]) == mi.EVENTS
+    else:
+        assert not mi.dropin().exists()
+
+
 def test_both_and_only(tmp_path):
     folder = mi.managed() / "managed-settings.d"
     folder.mkdir(parents=True)
@@ -43,7 +68,8 @@ def test_both_and_only(tmp_path):
     command()
     assert state.claude() == state.codex() == "locked"
     assert set(json.loads(mi.dropin().read_bytes())["hooks"]) == {
-        "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart"}
+        "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart",
+        "Notification"}
     meta = json.loads((rt.home() / "install.json").read_bytes())
     assert meta["claude_file"] == str(mi.dropin()) and meta["codex_file"] == str(cm.hooks_file())
     assert (rt.home() / rt.REPAIR).is_file()
@@ -52,6 +78,66 @@ def test_both_and_only(tmp_path):
     command(action="uninstall")
     assert state.codex() == "absent" and not rt.home().exists()
     assert all(file.read_bytes() == b'{ "org":1 }\r\n' for file in other)
+
+
+def test_uninstall_says_what_happens_to_open_sessions():
+    """An open session keeps the hook in memory. Its program is gone then, so the agent blocks
+    every message, and nothing in that window says why."""
+    command()
+    out = command(action="uninstall")
+    assert out.index("Open Claude Code and Codex sessions may stop") < out.index("claude: removed")
+    assert "`claude --resume`" in out[out.index("claude: removed"):]
+    assert "sessions" not in command(action="uninstall"), "nothing was installed any more"
+
+
+@pytest.mark.parametrize("fault", ["_user_can_change", "_owner_is_admin"])
+def test_an_open_folder_of_ours_comes_with_the_commands_that_lock_it(monkeypatch, fault):
+    """Seen in the first real installation: "ordinary users can change C:\\ProgramData\\OpenAI" and
+    nothing about what to do."""
+    folder = cm.system_folders()[0]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "Codex").mkdir(exist_ok=True)
+    monkeypatch.setattr(cm, fault, lambda p: (p == folder) == (fault == "_user_can_change"))
+    if os.name == "nt":
+        monkeypatch.setattr(cm, "_writable_acl", lambda p, rights: p == folder)
+    out = command("--only", "codex", ok=False)
+    assert out.count("Lock it") == 1, out
+    hint = out[out.index("codex: failed"):]
+    assert str(folder) in hint and "It holds: Codex" in hint
+    assert hint.index("It holds") < hint.index("Lock it"), "look first, then lock"
+    if os.name == "nt":
+        lines = [line.strip() for line in hint.splitlines() if line.strip().startswith("icacls")]
+        # In quotes: PowerShell reads brackets without them as code.
+        assert lines == [f'icacls "{folder}" "/setowner" "*S-1-5-32-544"', f'icacls "{folder}" "/reset"',
+                         f'icacls "{folder}" "/inheritance:r" "/grant:r" "*S-1-5-32-544:(OI)(CI)F" '
+                         '"*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"']
+    else:
+        assert f"sudo chown 0:0 {folder}" in hint and f"sudo chmod 755 {folder}" in hint
+
+
+def test_no_command_is_offered_for_a_folder_that_is_not_ours(monkeypatch):
+    """The same lock on ProgramData or a drive would break other programs."""
+    folder = cm.system_folders()[0].parent
+    monkeypatch.setattr(cm, "_user_can_change", lambda p: p == folder)
+    if os.name == "nt":
+        monkeypatch.setattr(cm, "_writable_acl", lambda p, rights: p == folder)
+    out = command("--only", "codex", ok=False)
+    assert f"ordinary users can change {folder}" in out
+    assert "icacls" not in out and "chmod" not in out and "not made by haltwire" in out
+
+
+def test_no_command_is_offered_for_a_name_somebody_else_chose(monkeypatch):
+    """PowerShell runs `$( )` in a file name inside double quotes, and the reader is an administrator."""
+    folder = mi.dropin().parent
+    folder.mkdir(parents=True)
+    trap = folder / "50-$(calc).json"
+    trap.write_text("{}")
+    monkeypatch.setattr(cm, "_user_can_change", lambda p: p == trap)
+    if os.name == "nt":
+        monkeypatch.setattr(cm, "_writable_acl", lambda p, rights: p == trap)
+    out = command("--only", "claude", ok=False)
+    assert "ordinary users can change" in out and "not made by haltwire" in out
+    assert "icacls" not in out and "sudo" not in out and "Lock it" not in out
 
 
 def test_missing_admin(monkeypatch):
@@ -191,6 +277,19 @@ def test_source_and_closure():
     assert version
 
 
+def test_haltwire_declares_every_package_it_copies():
+    """Otherwise pip may leave one out, and no machine installation is possible. colorama came
+    with click until 8.5, and here it always comes with pytest."""
+    import tomllib
+
+    from packaging.requirements import Requirement
+
+    from sandbox.connector.machine_packages import ROOTS
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text("utf-8"))["project"]
+    declared = {Requirement(text).name for text in project["dependencies"]}
+    assert {Requirement(text).name for text in ROOTS} <= declared
+
+
 @pytest.mark.parametrize("damage", ["missing", "changed", "no-hash"])
 def test_record(tmp_path, damage):
     import base64
@@ -294,3 +393,12 @@ def test_interrupted_upgrade(monkeypatch, tmp_path):
         shutil.copytree(original, rt.home())
     else:
         pytest.fail("incomplete fault sweep")
+
+
+def test_fake_server_bind_needs_no_dns(monkeypatch):
+    import socket
+    from tests.m2_fakes import FakeSyncServer
+
+    monkeypatch.setattr(socket, "getfqdn", lambda host: pytest.fail("DNS during bind"))
+    with FakeSyncServer() as server:
+        assert server.base_url.startswith("http://127.0.0.1:")

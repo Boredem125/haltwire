@@ -161,7 +161,7 @@ _BUILTIN_ENTRIES: list[_BlocklistEntry] = [
 # Obfuscation detection patterns
 # ---------------------------------------------------------------------------
 
-_OBFUSCATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+_SUBSTITUTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # $() command substitution used to build commands dynamically
     (
         re.compile(r"\$\([^)]+\)"),
@@ -172,6 +172,9 @@ _OBFUSCATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"`[^`]+`"),
         "Backtick command substitution detected",
     ),
+]
+
+_OBFUSCATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Heredoc injection (<<EOF or <<'EOF' followed by suspicious content)
     (
         re.compile(r"<<-?\s*['\"]?\w+['\"]?", re.IGNORECASE),
@@ -210,13 +213,17 @@ class CommandBlocklist:
         self._entries: list[_BlocklistEntry] = list(_BUILTIN_ENTRIES)
         self._custom_entries: list[_BlocklistEntry] = []
 
-    def check(self, command: str, parameters: dict[str, object] | None = None) -> tuple[bool, str]:
+    def check(self, command: str, parameters: dict[str, object] | None = None, *,
+              allow_substitution: bool = False) -> tuple[bool, str]:
         """Check whether *command* matches any blocklist pattern.
 
         Args:
             command: The command string to evaluate.
             parameters: Optional parameter dict.  Parameter values are
                 also scanned for embedded dangerous patterns.
+            allow_substitution: The caller itself makes sure that a command
+                with ``$( )`` or backticks never runs without a person's
+                approval. Every other pattern still counts, also inside them.
 
         Returns:
             A 2-tuple ``(is_blocked, reason)``.  When the command is
@@ -235,7 +242,7 @@ class CommandBlocklist:
                 return (True, f"[{entry.category}] {entry.reason}")
 
         # 2. Check obfuscation techniques.
-        obfuscation_reason = self._check_obfuscation(full_text)
+        obfuscation_reason = self._check_obfuscation(full_text, allow_substitution)
         if obfuscation_reason:
             return (True, f"[obfuscation] {obfuscation_reason}")
 
@@ -297,9 +304,10 @@ class CommandBlocklist:
         return self._entries + self._custom_entries
 
     @staticmethod
-    def _check_obfuscation(text: str) -> str:
+    def _check_obfuscation(text: str, allow_substitution: bool = False) -> str:
         """Return a reason string if obfuscation is detected, else empty."""
-        for pattern, reason in _OBFUSCATION_PATTERNS:
+        patterns = _OBFUSCATION_PATTERNS if allow_substitution else _SUBSTITUTION_PATTERNS + _OBFUSCATION_PATTERNS
+        for pattern, reason in patterns:
             if pattern.search(text):
                 return reason
         return ""

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import TCPServer
 from typing import Any
 
 
@@ -72,6 +73,13 @@ class FakeSyncHandler(BaseHTTPRequestHandler):
         pass  # silence request logs during tests
 
 
+class LocalHTTPServer(HTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up the Mac's name even for a local test.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeSyncServer:
     """A threaded HTTP server for testing sync endpoints.
 
@@ -84,7 +92,7 @@ class FakeSyncServer:
     """
 
     def __init__(self, host: str = "127.0.0.1", port: int = 0):
-        self._server = HTTPServer((host, port), FakeSyncHandler)
+        self._server = LocalHTTPServer((host, port), FakeSyncHandler)
         self._server.routes = {}  # type: ignore[attr-defined]
         self._server.requests = []  # type: ignore[attr-defined]
         self._thread: threading.Thread | None = None

@@ -133,7 +133,7 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
         launch = cwd
     key = digest([agent, sid])
     can_create = source != "compact" and not child and (
-        starting or agent == "claude" and kind not in ("PostToolUse", "PostToolUseFailure")
+        starting or agent == "claude" and kind not in ("PostToolUse", "PostToolUseFailure", "Notification")
     )
     home = keyhome.key_home_root()
     if home is None:
@@ -175,6 +175,8 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
         layout.pin = pin
         _directory(layout.state_dir / "sessions")
         _directory(layout.session_dir)
+        if layout.consent_dir:
+            _directory(layout.consent_dir)
         if agent == "claude":
             pin["base"] = str(layout.base)
             pin["state_id"] = _folder_id(layout.state_dir)
@@ -187,6 +189,17 @@ def _resolve(agent: str, payload: dict) -> FolderLayout:
             write_json(path.with_suffix(".scan"), pin)
         write_json(path, pin)
         return layout
+
+
+def never_seen(payload: dict) -> bool:
+    """The key home has nothing about this Claude session: it was open before the installation.
+    A session that lost only part of its records is damaged, not new."""
+    home = keyhome.key_home_root()
+    sid = payload.get("session_id")
+    if not home or not isinstance(sid, str) or not sid.strip() or len(sid) > 512:
+        return False
+    file = home / "sessions" / (digest(["claude", sid]) + ".json")
+    return not _present(file) and not _present(file.with_suffix(".scan"))
 
 
 def scan_lost_session(payload: dict) -> None:

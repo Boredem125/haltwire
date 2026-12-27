@@ -188,7 +188,7 @@ If several questions wait, choose one first with the arrow keys or a click. A ke
 
 `haltwire watch --plain` gives a plain-text view for terminals without full-screen support. `NO_COLOR` is respected.
 
-`haltwire watch --all` shows the open questions of every project you use, with frozen projects on top. Choose a question with the arrow keys or a click, then press `a`, `s` or `d`. If the question was answered elsewhere or changed after you saw it, nothing is sent. `--plain` and `--once` work too.
+`haltwire watch --all` shows the open questions of every project you use, in three groups: **WAITING NOW** (an agent waits for your answer), **TODAY** and **OLDER**, the newest first in each. More than 10 older questions stay hidden until you press `o`. Frozen projects are listed below them. The column **Agent** says who asks: Claude, Codex, or for a subagent `sub:`, its type and a short id. Two sessions of the same agent also show a short session id. Choose a question with the arrow keys or a click, then press `a`, `s` or `d`. If the question was answered elsewhere or changed after you saw it, nothing is sent. `--plain` and `--once` work too.
 
 `haltwire status` shows how often haltwire asked: questions per 100 actions of the last 7 days, counted from this project's audit log on this computer. An action is one tool call that haltwire checked. Under 20 actions it says there is too little data.
 
@@ -247,6 +247,15 @@ Add the files to `read.deny_globs` in `.sandbox/policy.json`. It works from the 
 When an action waits for you, haltwire sends a desktop pop-up so you do not
 have to keep `watch` in the foreground. A burst of requests replaces the last
 pop-up and shows the count; the sound plays at most once every few seconds.
+
+On Windows a click on the pop-up opens `haltwire watch --all` at that question.
+The click never approves anything: you still read the question and press a key.
+It works after you have started `haltwire watch --all` once, because that
+connects the click for your Windows user. `haltwire notify off` takes it away.
+
+A question in Claude's own window gets a pop-up only when it is still open
+after some seconds without a key press. Projects set up before 0.2.0 get it at
+once until you run `haltwire init` there again.
 
 ```bash
 haltwire notify on       # pop-up with sound (default)

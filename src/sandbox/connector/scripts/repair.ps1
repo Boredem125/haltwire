@@ -499,7 +499,7 @@ function Test-ClaudeFile {
         # Compare every token, including extra keys and handlers.
         $handler = '{"type":"command","onFailure":"block","timeout":120,"command":' + (Set-Text $program) +
             ',"args":["-I","-S","-B",' + (Set-Text $launcher) + ',"claude"]}'
-        $events = foreach ($event in 'SessionStart','PreToolUse','UserPromptSubmit','PostToolUse','PostToolUseFailure') {
+        $events = foreach ($event in 'SessionStart','PreToolUse','UserPromptSubmit','PostToolUse','PostToolUseFailure','Notification') {
             '"' + $event + '":[{"hooks":[' + $handler + ']}]'
         }
         $script:jsonAt = 0
@@ -507,7 +507,8 @@ function Test-ClaudeFile {
         while ($script:jsonText.Substring($script:jsonAt).Trim()) {
             [void]$actual.Append((Get-Token))
         }
-        return $actual.ToString() -ceq ('{"hooks":{' + ($events -join ',') + '}}')
+        return $actual.ToString() -ceq ('{"hooks":{' + ($events -join ',') + '}}') -or
+               $actual.ToString() -ceq ('{"hooks":{' + ($events[0..4] -join ',') + '}}')
     } catch { return $false }
 }
 
@@ -569,6 +570,7 @@ function Invoke-Uninstall {
 
     Say 'WARNING: this removes haltwire for the whole computer. Every project of every user loses its protection:'
     Say 'agents will read, write and run commands without any check by haltwire.'
+    Say 'Open Claude Code and Codex sessions may stop: then they block every message until they are started again.'
     if (-not $Yes) {
         [Console]::Out.Write('Type yes to go on: ')
         $answer = [Console]::In.ReadLine()
@@ -590,7 +592,7 @@ function Invoke-Uninstall {
         Say "Removed $here."
     }
     Say ''
-    Say 'haltwire is removed. Next: start your agents again; sessions that are open keep their old settings.'
+    Say 'haltwire is removed. Next: start your agents again. In Claude Code, `claude --resume` in the same folder continues a conversation.'
     Say 'Each user who turned the status line badge on should run: haltwire badge off'
     Say 'To protect this computer again, run "haltwire init --global" as administrator.'
 }

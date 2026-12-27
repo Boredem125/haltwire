@@ -14,15 +14,19 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 
 from sandbox.connector import keyhome, sessions, workspace, worktrees
 from sandbox.connector.layout import FolderLayout
+from sandbox.connector.policy import HOOK_WAIT_CAP, hook_wait_seconds
 from sandbox.connector.queue import EscalationQueue, StillClaimed, valid_request_id
 from sandbox.connector.workspace import WorkspaceError, _plain, _present, _read
 
 FAULTS = (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError)
+# An agent still waits for the answer, the question came today, or before that.
+GROUPS = ("now", "today", "older")
+GROUP_NAMES = {"now": "WAITING NOW", "today": "TODAY", "older": "OLDER"}
 LIST_EVERY = 5.0  # seconds between two looks at the list of projects; an answer checks its project anew
 CHANGED = "This request changed after it was shown. Look at it again"
 REPLACED = "This project was moved or replaced after the question was shown"
@@ -38,7 +42,7 @@ class Project:
     fault: str = ""      # why it can't be read
     gone: bool = False   # the folder, or haltwire in it, no longer exists
 
-    @property
+    @cached_property
     def layout(self) -> FolderLayout:
         """For reading only. An answer opens the project the way `haltwire watch` does."""
         return FolderLayout(self.root, base=self.base)
@@ -55,7 +59,7 @@ class Question:
     def slot(self) -> tuple:
         return str(self.project.base), self.request_id
 
-    @property
+    @cached_property
     def key(self) -> str:
         """Another project folder, another request or another content: another key."""
         return sessions.digest([*self.slot, self.project.id, self.project.folders, self.digest])
@@ -67,12 +71,32 @@ class Question:
 
 @dataclass
 class Snapshot:
-    questions: list[Question] = field(default_factory=list)      # oldest first
+    questions: list[Question] = field(default_factory=list)      # by group, newest first
     frozen: list[tuple[Project, str]] = field(default_factory=list)
     problems: list[tuple[Project, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     projects: int = 0
     error: str = ""  # the list of projects itself can't be read
+    group_of: dict[tuple, str] = field(default_factory=dict)
+
+    def group(self, question: Question) -> str:
+        return self.group_of.get(question.slot, "older")
+
+    def counts(self) -> dict[str, int]:
+        groups = [self.group(question) for question in self.questions]
+        return {name: groups.count(name) for name in GROUPS}
+
+    def freeze_groups(self):
+        """Keep separate notices for active projects and uncertain freeze states."""
+        active = {q.project.root for q in self.questions}
+        quiet = []
+        for project, state in self.frozen:
+            if state == "FROZEN" and project.root not in active:
+                quiet.append(project.root)
+            else:
+                yield state, [project.root], False
+        if quiet:
+            yield "FROZEN", quiet, True
 
 
 # --- the projects -----------------------------------------------------------------------
@@ -195,24 +219,67 @@ def _age_key(question: Question) -> float:
     return when if type(when) in (int, float) else 0.0
 
 
+def _arrange(found: Snapshot) -> None:
+    """Put every question in a group, and the newest of each group first."""
+    now = time.time()
+    today = time.localtime(now)[:3]
+    limits: dict[Path, int] = {}
+
+    def waits(question: Question, when: float) -> bool:
+        # A tool_call has already returned a denial with instructions to retry.
+        if question.record.get("kind") == "tool_call" or not now - HOOK_WAIT_CAP < when <= now:
+            return False
+        project = question.project
+        if project.base not in limits:
+            try:
+                limits[project.base] = hook_wait_seconds(json.loads(_read(project.layout.policy_file)))
+            except FAULTS + (OverflowError,):
+                limits[project.base] = HOOK_WAIT_CAP
+        return now - when < limits[project.base]
+
+    for question in found.questions:
+        when = _age_key(question)
+        try:
+            same_day = when > 0 and time.localtime(when)[:3] == today
+        except (OSError, ValueError, OverflowError):
+            same_day = False
+        found.group_of[question.slot] = "now" if waits(question, when) else "today" if same_day else "older"
+    found.questions.sort(key=lambda q: (GROUPS.index(found.group(q)), -_age_key(q)))
+
+
 class Reader:
     """Reads one folder per project and look. A file is opened again only after it changed."""
 
     def __init__(self) -> None:
         self._seen: dict[str, tuple] = {}
-        self._known: tuple[list[Project], int] = ([], 0)
-        self._list_at = float("-inf")
+        self._known: tuple[list[Project], int, Snapshot] = ([], 0, Snapshot())
+        self._list_at = self._reload_at = float("-inf")
 
     def read(self) -> Snapshot:
         result, seen, gone = Snapshot(), {}, []
         try:
-            if time.monotonic() - self._list_at >= LIST_EVERY:
-                self._known = projects()
-                self._list_at = time.monotonic()
-            known, nameless = self._known
+            now = time.monotonic()
+            if now - self._list_at >= LIST_EVERY:
+                current, nameless = projects()
+                previous = {p: p for p in self._known[0]}
+                known = [previous.get(p, p) for p in current]
+                health = Snapshot()
+                for project in known:
+                    if not project.gone and not project.fault:
+                        self._check_health(project, health)
+                # Another reader must never see half a list of frozen projects.
+                self._known = known, nameless, health
+                self._list_at = now
+            known, nameless, health = self._known
         except FAULTS as exc:
             detail = str(exc) if isinstance(exc, WorkspaceError) else "Check its permissions"
             return Snapshot(error=f"The list of projects in the key home can't be read. {detail}")
+        # An editor can preserve both size and mtime. Bound reuse even then.
+        if now - self._reload_at >= 1.8:
+            self._seen = {}
+            self._reload_at = now
+        result.frozen.extend(health.frozen)
+        result.problems.extend(health.problems)
         for project in known:
             if project.gone:
                 gone.append(project)
@@ -223,7 +290,7 @@ class Reader:
                 continue
             self._project(project, result, seen)
         self._seen = seen
-        result.questions.sort(key=_age_key)
+        _arrange(result)
         if gone:
             result.notes.append(f"{len(gone)} known folder(s) no longer exist or no longer use haltwire: "
                                 + ", ".join(str(p.root) for p in gone))
@@ -232,7 +299,7 @@ class Reader:
                                 "does not say where they are. Run haltwire init in them once.")
         return result
 
-    def _project(self, project: Project, result: Snapshot, seen: dict) -> None:
+    def _check_health(self, project: Project, result: Snapshot) -> None:
         try:
             layout = project.layout
             state = worktrees.freeze_state(layout)
@@ -243,6 +310,11 @@ class Reader:
             if failure := audit_error(layout.audit_dir):
                 result.problems.append((project, f"AUDIT ERROR: {failure}. Records may be missing. "
                                                  "Run haltwire verify in that folder"))
+        except FAULTS:
+            result.problems.append((project, "can't be read: Check the folder and its permissions"))
+
+    def _project(self, project: Project, result: Snapshot, seen: dict) -> None:
+        try:
             for found in waiting(project, self._seen, seen):
                 if isinstance(found, Question):
                     result.questions.append(found)
@@ -391,6 +463,57 @@ def clean(value, limit: int = 0) -> str:
     return text + (f"... ({len(raw) - limit} more characters)" if limit and len(raw) > limit else "")
 
 
+_AGENTS = {
+    "claude-code": "Claude", "claude": "Claude", "codex": "Codex", "codex-cli": "Codex",
+    "cursor": "Cursor", "gemini-cli": "Gemini", "gemini": "Gemini", "mcp": "MCP",
+    "antigravity-cli": "Antigravity", "antigravity": "Antigravity",
+}
+
+
+def _agent(record: dict) -> tuple[str, str]:
+    ident = record.get("identity")
+    agent = record.get("agent")
+    ident = ident if isinstance(ident, dict) else {}
+    agent = agent if isinstance(agent, dict) else {}
+    kind = clean(ident.get("agent_type") or agent.get("kind") or "?", 32)
+    sid = str(agent.get("agent_session_id") or ident.get("session_id") or "")
+    child = ident.get("subagent_id") or agent.get("subagent_id") or record.get("agent_id")
+    if child:
+        # A child chooses its type. Never show it as a top-level name.
+        name = kind if re.fullmatch(r"[a-zA-Z0-9_-]+", kind) else "?"
+        return f"sub:{name[:7]}#{_short_agent_id(str(child))}", sid
+    return _AGENTS.get(kind.lower(), "?"), sid
+
+
+def _short_agent_id(value: str) -> str:
+    token = clean(value, 6)[:6]
+    return token if re.fullmatch(r"[a-zA-Z0-9_-]+", token) else sessions.digest(value)[:6]
+
+
+def agent_labels(questions: list[Question]) -> dict[tuple, str]:
+    agents = {q.slot: _agent(q.record) for q in questions}
+    by_name: dict[str, set[str]] = {}
+    for name, sid in agents.values():
+        if sid:
+            by_name.setdefault(name, set()).add(sid)
+    labels = {}
+    for name, ids in by_name.items():
+        if name == "?" or len(ids) < 2:
+            continue
+        used = set()
+        for index, sid in enumerate(sorted(ids)):
+            token = _short_agent_id(sid)
+            if token in used:
+                token = f"~{index:x}"
+            used.add(token)
+            short = name
+            if name.startswith("sub:"):
+                child, code = name[4:].split("#")
+                short = f"sub:{child[:3]}#{code[:3]}"
+            labels[name, sid] = f"{short} {token}"
+    return {slot: labels.get(pair, pair[0]) for slot, pair in agents.items()}
+
+
 def subject(record: dict) -> str:
     return str(record.get("command") or record.get("path") or record.get("url") or "")
 
@@ -401,6 +524,12 @@ def wants(record: dict) -> str:
         return "write a file" if record.get("mode") == "write" else "read a file or folder"
     return {"fetch": "fetch a web address", "tool_call": f"call {record.get('tool_name') or 'a tool'} once"
             }.get(kind, "run a command")
+
+
+def session_covers(record: dict) -> str:
+    """The tools that a yes for the session covers. The request waits in the project, so the person
+    has to see the list as it is now."""
+    return clean(", ".join(map(str, record.get("session_keys") or [])), 200)
 
 
 def content(record: dict, limit: int = 4000) -> str:

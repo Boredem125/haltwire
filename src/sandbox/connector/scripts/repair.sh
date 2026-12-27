@@ -354,7 +354,7 @@ only_ours() {
     sed 's|\\/|/|g' "$1" | HALTWIRE_OURS="$here/runtime/" awk '
         BEGIN { ours = ENVIRON["HALTWIRE_OURS"] }
         /^[ \t]*[]{}[]+,?[ \t]*$/ { next }
-        /^[ \t]*"(hooks|SessionStart|PreToolUse|PostToolUse|PostToolUseFailure|UserPromptSubmit)": [[{]+[ \t]*$/ { next }
+        /^[ \t]*"(hooks|SessionStart|PreToolUse|PostToolUse|PostToolUseFailure|UserPromptSubmit|Notification)": [[{]+[ \t]*$/ { next }
         /^[ \t]*"type": "command",?[ \t]*$/ { next }
         /^[ \t]*"timeout": [0-9]+,?[ \t]*$/ { next }
         /^[ \t]*"onFailure": "block",?[ \t]*$/ { next }
@@ -364,7 +364,7 @@ only_ours() {
         END { exit (foreign || !found) }'
 }
 
-# Only the five identical handlers in the layout written by the installer.
+# The previous installer stopped after PostToolUseFailure.
 claude_only_ours() {
     HALTWIRE_ROOT="$here/runtime/" awk '
         BEGIN { base = ENVIRON["HALTWIRE_ROOT"] }
@@ -381,11 +381,18 @@ claude_only_ours() {
             sub(/\/launcher\.py$/, "", runtime)
             if (runtime !~ /^[A-Za-z0-9._-]+$/ || runtime == "." || runtime == "..") exit 1
             if (program !~ /^\/[^"\\]*\/python[0-9.]*$/) exit 1
+            # System Python is allowed, but never a copy from another runtime.
+            if (program ~ /\/\.\.\//) exit 1
+            folder = program
+            sub(/python[0-9.]*$/, "", folder)
+            if (index(program, base) == 1 && folder != base runtime "/python/bin/") exit 1
             handler = "{\"type\": \"command\",\"onFailure\": \"block\",\"timeout\": 120,\"command\": \"" program "\",\"args\": [\"-I\",\"-S\",\"-B\",\"" launcher "\",\"claude\"]}"
-            split("SessionStart PreToolUse UserPromptSubmit PostToolUse PostToolUseFailure", events, " ")
+            split("SessionStart PreToolUse UserPromptSubmit PostToolUse PostToolUseFailure Notification", events, " ")
             expected = "{\"hooks\": {"
-            for (i = 1; i <= 5; i++)
+            for (i = 1; i <= 6; i++) {
                 expected = expected (i == 1 ? "" : ",") "\"" events[i] "\": [{\"hooks\": [" handler "]}]"
+                if (i == 5 && text == expected "}}") exit 0
+            }
             exit (text != expected "}}")
         }' "$1"
 }
@@ -437,6 +444,7 @@ uninstall() {
 
     say 'WARNING: this removes haltwire for the whole computer. Every project of every user loses its protection:'
     say 'agents will read, write and run commands without any check by haltwire.'
+    say 'Open Claude Code and Codex sessions may stop: then they block every message until they are started again.'
     if [ -z "$yes" ]; then
         printf 'Type yes to go on: '
         answer=''
@@ -464,7 +472,7 @@ uninstall() {
         did "Removed $here."
     fi
     say ''
-    say 'haltwire is removed. Next: start your agents again; sessions that are open keep their old settings.'
+    say 'haltwire is removed. Next: start your agents again. In Claude Code, `claude --resume` in the same folder continues a conversation.'
     say 'Each user who turned the status line badge on should run: haltwire badge off'
     say 'To protect this computer again, run "haltwire init --global" as administrator.'
 }

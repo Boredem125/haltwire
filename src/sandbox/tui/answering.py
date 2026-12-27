@@ -19,34 +19,55 @@ NOTHING = "Choose a question with the arrow keys or a click. Then a approves, s 
 LOST = "The question you were looking at was answered somewhere else, or it changed. Nothing was sent.\n\n" + NOTHING
 
 
+class Heading(str):
+    """The row with the name of a group. The keys step over it, and a click can't choose it."""
+
+
 class QuestionTable(DataTable):
     """Shows no cursor until a question is chosen. The app ignores the table's own messages, because
     a refresh causes them as well."""
 
-    def _move(self, action) -> None:
+    def _move(self, action, step: int = 1) -> None:
         if self.show_cursor:
             action()
-        else:
-            self.show_cursor = True
-        self.app.choose(self.cursor_row)
+        row = self._beside_headings(step)
+        if row is None:
+            self.show_cursor = False
+            return
+        self.show_cursor = True
+        if row != self.cursor_row:
+            self.move_cursor(row=row)
+        self.app.choose(row)
+
+    def _beside_headings(self, step: int) -> int | None:
+        """The row of the cursor, or the next one in this direction that isn't a heading, or the next
+        one the other way. None when there are only headings."""
+        rows = self.app._rows
+        start = self.cursor_row
+        ahead = range(start, len(rows) if step > 0 else -1, step)
+        behind = range(start, -1 if step > 0 else len(rows), -step)
+        for row in (*ahead, *behind):
+            if 0 <= row < len(rows) and not isinstance(rows[row][1], Heading):
+                return row
+        return None if rows else start
 
     def action_cursor_down(self) -> None:
         self._move(super().action_cursor_down)
 
     def action_cursor_up(self) -> None:
-        self._move(super().action_cursor_up)
+        self._move(super().action_cursor_up, -1)
 
     def action_page_down(self) -> None:
         self._move(super().action_page_down)
 
     def action_page_up(self) -> None:
-        self._move(super().action_page_up)
+        self._move(super().action_page_up, -1)
 
     def action_scroll_top(self) -> None:
         self._move(super().action_scroll_top)
 
     def action_scroll_bottom(self) -> None:
-        self._move(super().action_scroll_bottom)
+        self._move(super().action_scroll_bottom, -1)
 
     def action_select_cursor(self) -> None:
         self._move(lambda: None)
@@ -56,6 +77,8 @@ class QuestionTable(DataTable):
         row = event.style.meta.get("row", -1)
         if 0 <= row < self.row_count:
             event.stop()
+            if isinstance(self.app._rows[row][1], Heading):
+                return
             self.show_cursor = True
             self.move_cursor(row=row)
             self.app.choose(row)
@@ -84,13 +107,16 @@ class Answering:
     def _table(self) -> QuestionTable:
         return self.query_one(QuestionTable)
 
-    def _fill(self, rows: list[tuple[str, Any, list]]) -> None:
-        """(key, item, cells) of every row. Only the ages change as long as the keys don't."""
+    def _fill(self, rows: list[tuple[str, Any, list]], columns=("Age",)) -> None:
+        """Only ages and session labels can change without changing row keys."""
         table = self._table
         if [key for key, *_ in rows] == [key for key, _ in self._rows]:
-            for key, item, _ in rows:
+            indices = [(name, table.get_column_index(name)) for name in columns]
+            for key, item, cells in rows:
                 if isinstance(item, oq.Question):
-                    table.update_cell(key, "Age", when(item))
+                    for name, index in indices:
+                        if table.get_cell(key, name) != cells[index]:
+                            table.update_cell(key, name, cells[index])
             return
         self._rows = [(key, item) for key, item, _ in rows]
         table.clear()
@@ -168,6 +194,7 @@ def when(question: oq.Question) -> str:
     from sandbox.tui.app import _age
 
     try:
-        return _age(question.record["created_at"])
+        days = int((time.time() - question.record["created_at"]) / 86400)
+        return f"{days}d" if days > 0 else _age(question.record["created_at"])
     except (KeyError, TypeError, ValueError, OverflowError):
         return "?"

@@ -1007,7 +1007,7 @@ class HaltwireApp(Answering, App[None]):
     def _answered(self) -> None:
         self._do_refresh()
 
-    def _show_detail(self, rec: dict[str, Any]) -> None:
+    def _show_detail(self, rec: dict[str, Any], *, agent_label: str = "") -> None:
         detail = self.query_one("#detail-pane", Static)
 
         # Update detail panel border colour by severity
@@ -1098,12 +1098,15 @@ class HaltwireApp(Answering, App[None]):
 
         # Agent session info: type + first 8 chars of session id
         from sandbox.connector.memory import agent_session_of, session_refusal
+        from sandbox.connector.open_questions import session_covers
         agent_sid = agent_session_of(rec)
         agent_type = ""
         ident = rec.get("identity") or {}
         agent_obj = rec.get("agent") or {}
         agent_type = str(ident.get("agent_type") or agent_obj.get("kind") or "")
-        if agent_sid:
+        if agent_label:
+            parts.append(Text("Agent: ", "bold").append(agent_label))
+        elif agent_sid:
             parts.append(Text("Agent: ", "bold").append(_full_text(agent_type)).append(" ").append(_full_text(agent_sid, 8)))
         elif agent_type:
             parts.append(Text("Agent: ", "bold").append(_full_text(agent_type)))
@@ -1111,7 +1114,8 @@ class HaltwireApp(Answering, App[None]):
         # Session-approve eligibility
         refusal = session_refusal(rec)
         if refusal is None:
-            parts.append(Text("Session approve (s): yes", "#00b894"))
+            covers = session_covers(rec)
+            parts.append(Text("Session approve (s): yes" + (f", covers {covers}" if covers else ""), "#00b894"))
         else:
             parts.append(Text("Session approve (s): no -- ", "#fdcb6e").append(_full_text(refusal, 80)))
 

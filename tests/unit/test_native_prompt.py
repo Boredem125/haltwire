@@ -1060,3 +1060,52 @@ def test_the_ran_record_names_the_command_without_its_secrets(layout):
     ran = _events(layout, "native_prompt_ran")[0]
     assert "docker login" in ran["command"] and secret not in json.dumps(ran)
     assert "docker login" in _format_feed_line(ran, "native_prompt_ran")
+
+    log = (layout.logs_dir / "activity.log").read_text(encoding="utf-8")
+    assert "docker login" in log and secret not in log
+    assert "ASKED" in log and "APPROVED" in log and log.count("tu_ran") == 2
+
+
+def test_native_activity_no_result(layout):
+    assert _decide(layout, tool_use_id="tu_none", prompt_id="p1")[0] == "ask"
+    _decide(layout, prompt_id="p2", tool_input={"command": "git status"})
+    log = (layout.logs_dir / "activity.log").read_text(encoding="utf-8")
+    assert "tu_none" in log and "no result seen" in log and "DENIED" not in log
+
+
+def test_native_activity_write_error(layout, monkeypatch):
+    from sandbox.connector.queue import EscalationQueue
+
+    def broken(*args):
+        raise OSError("full")
+
+    monkeypatch.setattr(EscalationQueue, "_activity", broken)
+    assert _decide(layout)[0] == "ask"
+
+
+@pytest.mark.parametrize("name", ["logs_cmd", "_watch_plain", "export_evidence_cmd"])
+def test_activity_hints(name):
+    import inspect
+    from sandbox.cli import connector_cmds, evidence_cmds
+
+    cmd = getattr(evidence_cmds if name.startswith("export") else connector_cmds, name)
+    source = inspect.getsource(getattr(cmd, "callback", cmd))
+    assert "sandbox verify" not in source and "sandbox explain" not in source
+    assert "haltwire " in source
+
+
+def test_subagent_question_keeps_its_id(layout):
+    _decide(layout, agent_id="child12345", agent_type="Explore")
+    [path] = layout.pending_dir.glob("*.json")
+    assert "child12345" in path.read_text(encoding="utf-8")
+
+
+def test_activity_uses_same_id_as_machine_marker(layout):
+    from types import SimpleNamespace
+    from sandbox.connector.hook_eval import _native_activity
+
+    layout.hook_call = SimpleNamespace(request_id="machine-id")
+    _native_activity(layout, {"event": "native_prompt_shown", "tool_use_id": "host-id"})
+    _native_activity(layout, {"event": "native_prompt_not_run", "tool_use_id": "machine-id"})
+    log = (layout.logs_dir / "activity.log").read_text(encoding="utf-8")
+    assert log.count("machine-id") == 2

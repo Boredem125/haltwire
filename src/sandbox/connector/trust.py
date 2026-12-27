@@ -136,12 +136,14 @@ def prepare(layout: FolderLayout) -> str | None:
     legacy_id = _check_replacement(source)
     had_policy = _present(source.policy_file)
     keep = _review(source, bool(legacy_id)) if had_policy else None
+    if layout.remembered:
+        layout.remembered.unlink(missing_ok=True)  # consent for what was here before
     if legacy_id and keep is not None:
         if _check_replacement(source) != legacy_id:
             raise WorkspaceError("Registration changed during review. Run haltwire init again.")
         if old is not None:
             os.replace(old, layout.base)
-        layout.remembered.unlink(missing_ok=True)
+        (layout.state_dir / "remembered.json").unlink(missing_ok=True)  # written before 0.2.0
         return "keep"
     if not any(source.base.iterdir()) and old is None:
         return None

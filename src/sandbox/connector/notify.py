@@ -56,6 +56,10 @@ $null = $t.Item(0).AppendChild($x.CreateTextNode($env:HALTWIRE_TITLE))
 $null = $t.Item(1).AppendChild($x.CreateTextNode($env:HALTWIRE_BODY))
 $a = $x.CreateElement('audio'); $a.SetAttribute('silent', 'true')
 $null = $x.SelectSingleNode('/toast').AppendChild($a)
+if ($env:HALTWIRE_LINK) {
+  $x.DocumentElement.SetAttribute('activationType', 'protocol')
+  $x.DocumentElement.SetAttribute('launch', $env:HALTWIRE_LINK)
+}
 $n = [Windows.UI.Notifications.ToastNotification]::new($x)
 $n.Tag = $env:HALTWIRE_TAG; $n.Group = 'haltwire'
 $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
@@ -146,8 +150,9 @@ def _one_line(text: str, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def build_text(layout: FolderLayout, rec: dict[str, Any], waiting: int, where: str) -> tuple[str, str]:
-    """(title, body). *where* is "watch" or "agent": where the human decides."""
+def build_text(layout: FolderLayout, rec: dict[str, Any], waiting: int, where: str,
+               click: bool = False) -> tuple[str, str]:
+    """(title, body). *where* is "watch" or "agent": where the human decides. *click*: a click opens it."""
     from sandbox.connector.alerts import _mask_secrets
     from sandbox.connector.memory import agent_session_of
     from sandbox.connector.scrub import scrub_text
@@ -166,7 +171,8 @@ def build_text(layout: FolderLayout, rec: dict[str, Any], waiting: int, where: s
     if session:
         who += f" session {session[:8]}"
     code = str(rec.get("reason_code") or (rec.get("trigger") or ["approval"])[0] or "approval")
-    place = "Answer in the agent window" if where == "agent" else "Open haltwire watch"
+    place = "Answer in the agent window, not in haltwire watch" if where == "agent" else (
+        "Click to read it, or open haltwire watch --all" if click else "Open haltwire watch --all")
     body = f"[{code}] {_one_line(what, _MAX_COMMAND)}\n{_one_line(who, 60)}. {place}."
     return _one_line(title, 120), body
 
@@ -193,7 +199,8 @@ def _sound_due(layout: FolderLayout) -> bool:
     return True
 
 
-def _commands(title: str, body: str, sound: bool, tag: str) -> list[tuple[list[str], dict[str, str]]]:
+def _commands(title: str, body: str, sound: bool, tag: str,
+              link: str = "") -> list[tuple[list[str], dict[str, str]]]:
     """[(argv, extra environment)] for this platform; empty if it has no notifier."""
     flag = "1" if sound else "0"
     if sys.platform == "win32":
@@ -203,7 +210,7 @@ def _commands(title: str, body: str, sound: bool, tag: str) -> list[tuple[list[s
             return []
         return [([exe, "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_SCRIPT],
                  {"HALTWIRE_TITLE": title, "HALTWIRE_BODY": body,
-                  "HALTWIRE_SOUND": flag, "HALTWIRE_TAG": tag})]
+                  "HALTWIRE_SOUND": flag, "HALTWIRE_TAG": tag, "HALTWIRE_LINK": link})]
     if sys.platform == "darwin":
         exe = "/usr/bin/osascript"
         if not os.path.isfile(exe):
@@ -244,20 +251,25 @@ def _spawn(argv: list[str], extra_env: dict[str, str]) -> bool:
     return True
 
 
-def notify_wait(layout: FolderLayout, rec: dict[str, Any], where: str = "watch") -> bool:
+def notify_wait(layout: FolderLayout, rec: dict[str, Any], where: str = "watch", waiting: int = 1) -> bool:
     """Tell the human that *rec* waits for them. Never raises; True if sent."""
     try:
         current = mode()
         if current == "off":
             return False
-        waiting = 1
         if where == "watch":
             waiting = max(1, sum(1 for _ in layout.pending_dir.glob("*.json")))
-        title, body = build_text(layout, rec, waiting, where)
-        tag = hashlib.sha256(str(layout.root).encode("utf-8")).hexdigest()[:16]
+        from sandbox.connector import open_link
+
+        # Claude's own window can't be opened from here, so only the other questions get a link.
+        link = open_link.link(rec.get("request_id")) if where == "watch" and open_link.ready() else ""
+        title, body = build_text(layout, rec, waiting, where, bool(link))
+        # A pop-up replaces only an older one that is answered in the same place.
+        place = "" if where == "watch" else f"\0{where}\0{rec.get('asked_in', '')}"
+        tag = hashlib.sha256(f"{layout.root}{place}".encode("utf-8")).hexdigest()[:16]
         sound = current == "on" and _sound_due(layout)
         sent = False
-        for argv, extra_env in _commands(title, body, sound, tag):
+        for argv, extra_env in _commands(title, body, sound, tag, link):
             sent = _spawn(argv, extra_env) or sent
         return sent
     except Exception:  # noqa: BLE001 — a pop-up must never affect the decision

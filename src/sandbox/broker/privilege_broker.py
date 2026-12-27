@@ -72,6 +72,18 @@ class BrokerRequest:
         }
 
 
+def own_console() -> dict[str, Any]:
+    """Options for subprocess that keep an approved command off the terminal of the person who
+    approved it. There it could read their keys, press "a" for the next question, or switch off the
+    input mode that the list needs for arrow keys and the mouse.
+
+    This ends the sharing, it is no jail: on Windows a program of the same user can still look for
+    another console and attach to it. Only a separate user account would prevent that."""
+    if sys.platform == "win32":
+        return {"stdin": subprocess.DEVNULL, "creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"stdin": subprocess.DEVNULL, "start_new_session": True}
+
+
 class PrivilegeBroker:
     """Mediates privileged command execution through human approval."""
 
@@ -394,6 +406,7 @@ class PrivilegeBroker:
                     timeout=self._exec_timeout,
                     cwd=exec_cwd,
                     env=clean_env,
+                    **own_console(),
                 ),
             )
             req.exit_code = result.returncode

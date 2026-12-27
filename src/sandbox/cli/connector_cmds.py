@@ -656,7 +656,17 @@ def doctor_cmd(path: str, as_json: bool, live: bool) -> None:
             click.echo(f"Status line badge: {badge['state']}" + (f" ({badge['reason']})" if badge["reason"] else ""))
         for warning in result["warnings"]:
             click.echo(f"WARNING: {warning}")
-        click.echo("Result: " + result["summary"])
+        summary = result["summary"]
+        if result["exit_code"] == 1:
+            groups = []
+            for status, label in (("protected", "covered"), ("not protected", "not covered"),
+                                  ("unknown", "coverage unknown"), ("not protected yet", "not covered yet")):
+                names = [name for name, row in result["agents"].items() if row["status"] == status]
+                if names:
+                    agents = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+                    groups.append(f"{agents} {label}")
+            summary = ", ".join(groups)
+        click.echo("Result: " + summary)
     raise SystemExit(result["exit_code"])
 
 
@@ -1457,7 +1467,7 @@ def _watch_plain(path: str, reviewer: str | None, once: bool) -> None:
         actions = rec.get("actual_actions") or []
         if actions:
             show("Actually: " + "; ".join(a["label"] for a in actions))
-        click.echo(f"          (use `sandbox explain {rid}` for the full breakdown)")
+        click.echo(f"          (use `haltwire explain {rid}` for the full breakdown)")
         fatigue = assess_fatigue(layout, reviewer)
         if fatigue.fatigued:
             cfg = load_policy(layout.policy_file).oversight
@@ -1743,8 +1753,8 @@ def logs_cmd(path: str, lines: int) -> None:
     for line in content[-lines:]:
         click.echo(line)
     click.echo(f"\n({len(content)} total lines — full log at {log_file})")
-    click.echo("For the signed, tamper-evident record use `sandbox verify` / "
-               "`sandbox explain <id>`.")
+    click.echo("For the signed, tamper-evident record use `haltwire verify` / "
+               "`haltwire explain <id>`.")
 
 
 @click.command("explain")
@@ -2083,7 +2093,7 @@ def policy_set_trigger(trigger: str, verdict: str, path: str) -> None:
 @click.argument("path", default=".")
 def policy_forget(path: str) -> None:
     """Clear all remembered (session-scoped) decisions for every agent session."""
-    from sandbox.connector.memory import DecisionMemory
+    from sandbox.connector.memory import forget_folder
 
     layout = _user_layout(path)
     if layout is None:
@@ -2091,8 +2101,7 @@ def policy_forget(path: str) -> None:
         raise SystemExit(1)
 
     # Clear every agent session, not just the current one.
-    memory = DecisionMemory(layout.remembered, "")
-    memory.forget_every_session()
+    forget_folder(layout)
     click.echo("Cleared remembered decisions for every agent session.")
 
 

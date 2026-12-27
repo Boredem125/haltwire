@@ -27,6 +27,7 @@ dependencies = [
     "google-genai>=1.0.0",
     # TUI dashboard for `watch` command.
     "textual>=0.85.0",
+    "rich>=13",
 ]
 
 [project.optional-dependencies]

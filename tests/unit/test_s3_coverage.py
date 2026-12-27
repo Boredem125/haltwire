@@ -355,3 +355,17 @@ def test_json_names_match_the_documented_list(place):
         assert set(agent["last_call"]) == {"time", "environment", "reason"}
         assert set(agent["actions"]) == {"shell", "file_read", "file_write", "search", "web", "mcp",
                                          "subagent_start"}
+
+
+def test_doctor_names_mixed_coverage(monkeypatch):
+    statuses = {"Claude": "protected", "Codex": "protected", "Antigravity": "not protected"}
+    data = {"agents": {k: {"status": v} for k, v in statuses.items()},
+            "coverage": {"agents": {k.lower(): {"installed": True} for k in statuses}},
+            "exit_code": 1, "summary": "protection missing", "warnings": [], "note": "", "badge": {"state": "off"}}
+    monkeypatch.setattr(doctor, "report", lambda *args: data)
+    monkeypatch.setattr(coverage, "lines", lambda part: [])
+    result = CliRunner().invoke(cli, ["doctor"])
+    assert result.exit_code == 1
+    assert result.output.splitlines()[-1] == "Result: Claude and Codex covered, Antigravity not covered"
+    result = CliRunner().invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1 and json.loads(result.output) == data

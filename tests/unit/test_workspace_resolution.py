@@ -14,6 +14,7 @@ from sandbox.cli.connector_cmds import init_cmd
 from sandbox.connector import keyhome, presets
 from sandbox.connector.classify import classify
 from sandbox.connector.layout import FolderLayout
+from sandbox.connector.memory import DecisionMemory
 from sandbox.connector.policy import load_policy, save_policy
 
 
@@ -103,7 +104,7 @@ def test_untrusted_runtime_and_legacy_are_never_adopted(tmp_path):
     policy.auto_allow = True
     save_policy(policy, lo.policy_file)
     lo.session_file.write_text('{"python":"attacker"}')
-    lo.remembered.write_text("bad")
+    (lo.state_dir / "remembered.json").write_text("bad")
     keyhome.read_pins(lo)
     before = {p: p.read_bytes() for p in lo.base.rglob("*") if p.is_file()}
     from sandbox.connector.workspace import legacy_candidates
@@ -137,7 +138,8 @@ def test_interactive_policy_review_fresh_runtime(tmp_path, choice):
     old.auto_allow = True
     old.shell.allow_patterns.append("^anything")
     save_policy(old, lo.policy_file)
-    lo.remembered.write_text("FORGED")
+    (lo.state_dir / "remembered.json").write_text("FORGED")
+    DecisionMemory(lo.remembered, "a").remember("command", "x y")
     (lo.pending_dir / "evil.json").write_text("{}")
     old_id = keyhome.workspace_id(lo, audit=False)
     # A copied project has the right ID but a registration for a different root.
@@ -147,7 +149,8 @@ def test_interactive_policy_review_fresh_runtime(tmp_path, choice):
     assert "auto_allow" in out.output and "shell.allow_patterns" in out.output
     assert "anything" in out.output
     assert load_policy(lo.policy_file).auto_allow == (choice == "keep")
-    assert not lo.remembered.exists() and not (lo.pending_dir / "evil.json").exists()
+    assert not lo.remembered.exists() and not (lo.state_dir / "remembered.json").exists()
+    assert not (lo.pending_dir / "evil.json").exists()
     assert any(p.read_text() == "FORGED" for p in lo.state_dir.rglob("remembered.json"))
     assert keyhome.workspace_id(lo) != old_id
     assert resolve(tmp_path).base == lo.base
@@ -299,7 +302,7 @@ def test_interrupted_preservation_requires_review(tmp_path):
     lo = FolderLayout(tmp_path)
     save_policy(presets.build("solo"), lo.policy_file)
     lo.ensure_dirs()
-    lo.remembered.write_text("never load me")
+    (lo.state_dir / "remembered.json").write_text("never load me")
     real = os.replace
 
     def interrupt(src, dest):
@@ -314,7 +317,7 @@ def test_interrupted_preservation_requires_review(tmp_path):
     assert human(tmp_path).exit_code != 0
     assert human(tmp_path, "keep\n").exit_code == 0
     assert (lo.state_dir / "previous/state/remembered.json").read_text() == "never load me"
-    assert not lo.remembered.exists()
+    assert not lo.remembered.exists() and not (lo.state_dir / "remembered.json").exists()
 
 
 def test_indirect_init_invocations(tmp_path):
@@ -413,9 +416,11 @@ def test_legacy_keep_in_place(tmp_path):
     rid = EscalationQueue(lo).submit({"kind": "tool_call", "tool_name": "mcp__files__open",
                                       "root": str(tmp_path), "command": "open", "fingerprint": fp})
     asyncio.run(approval.approve(lo, rid, approval.default_reviewer()))
-    lo.remembered.write_text("saved")
+    DecisionMemory(lo.remembered, "a").remember("command", "x y")
+    saved = lo.remembered.read_text()
+    (lo.state_dir / "remembered.json").write_text("saved")
     assert human(tmp_path, "cancel\n").exit_code != 0
-    assert lo.remembered.read_text() == "saved"
+    assert lo.remembered.read_text() == saved and (lo.state_dir / "remembered.json").read_text() == "saved"
     assert tool_grants.find_grant(lo, fp) is not None
     with patch("sandbox.connector.trust.interactive", return_value=True), \
             patch("sandbox.connector.install._resolve_shells", return_value={}):
@@ -468,13 +473,13 @@ def test_preserving_protected(tmp_path, tool, args):
 
 
 @pytest.mark.parametrize("machine,symbol", [("arm64", "statfs"), ("x86_64", "statfs$INODE64")])
-def test_macos_mount_flags(machine, symbol):
+def test_macos_mount_flags(tmp_path, machine, symbol):
     import ctypes
     from unittest.mock import Mock
     from sandbox.connector import workspace
 
     def local(path, buf):
-        assert path == b"/repo"
+        assert path == os.fsencode(tmp_path)
         assert ctypes.sizeof(buf._obj) == 2168
         ctypes.c_uint32.from_buffer(buf._obj, 64).value = 0x1000
         return 0
@@ -484,14 +489,14 @@ def test_macos_mount_flags(machine, symbol):
         vfs.return_value.f_flag = 0
         call = Mock(side_effect=local)
         setattr(lib.return_value, symbol, call)
-        assert not workspace.network_drive("/repo")
+        assert not workspace.network_drive(tmp_path)
         call.side_effect = None
         call.return_value = 0
-        assert workspace.network_drive("/repo")
+        assert workspace.network_drive(tmp_path)
         call.return_value = -1
-        assert workspace.network_drive("/repo")
+        assert workspace.network_drive(tmp_path)
         call.side_effect = OSError("unavailable")
-        assert workspace.network_drive("/repo")
+        assert workspace.network_drive(tmp_path)
 
 
 def test_wsl_uses_mount_type(monkeypatch):
