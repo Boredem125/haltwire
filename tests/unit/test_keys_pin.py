@@ -166,3 +166,68 @@ def test_classify_denies_keys_pin(workspace):
     )
     assert result.verdict == "deny"
     assert "APPROVER_CLI" in (result.reason_code or "")
+
+
+# ------------------------------------------------------------------ several windows at once
+
+
+def _busy_log(workspace, monkeypatch, meanwhile, times=99):
+    """The audit log is locked by another window, which does *meanwhile*."""
+    from sandbox.connector import audit, keyhome
+
+    keyhome.workspace_id(workspace)  # has a record of its own
+    real, calls = audit.FolderAudit.append, []
+
+    def append(self, record):
+        calls.append(record["event"])
+        if len(calls) > times:
+            return real(self, record)
+        meanwhile(len(calls))
+        raise audit._LockTimeout("Could not acquire audit lock after 1s")
+
+    monkeypatch.setattr(audit.FolderAudit, "append", append)
+    return calls
+
+
+def test_a_key_that_another_window_registers_meanwhile_is_used(workspace, monkeypatch):
+    from sandbox.connector import keyhome, signing
+
+    calls = _busy_log(workspace, monkeypatch, lambda n: n == 2 and keyhome.write_pin(workspace, "ann", "ab" * 32))
+    signing._pin_and_audit(workspace, "ann", "ab" * 32)
+    assert calls == ["key_pinned"] * 2
+    assert keyhome.get_pinned_key(workspace, "ann") == "ab" * 32
+
+
+def test_registration_waits_for_a_busy_log_and_records_once(workspace, monkeypatch):
+    from sandbox.connector import keyhome, signing
+
+    _busy_log(workspace, monkeypatch, lambda n: None, times=3)
+    signing._pin_and_audit(workspace, "ann", "ab" * 32)
+    assert keyhome.get_pinned_key(workspace, "ann") == "ab" * 32
+    text = "".join(p.read_text(encoding="utf-8") for p in workspace.audit_dir.rglob("records.jsonl"))
+    assert text.count('"key_pinned"') == 1
+
+
+def test_a_log_that_stays_busy_registers_nothing(workspace, monkeypatch):
+    from sandbox.connector import keyhome, signing
+
+    calls = _busy_log(workspace, monkeypatch, lambda n: None)
+    with pytest.raises(keyhome.KeyHomeError, match="cannot record key_pinned"):
+        signing._pin_and_audit(workspace, "ann", "ab" * 32)
+    assert keyhome.get_pinned_key(workspace, "ann") is None and len(calls) == 5
+
+
+def test_another_error_of_the_log_is_not_repeated(workspace, monkeypatch):
+    from sandbox.connector import audit, keyhome, signing
+
+    keyhome.workspace_id(workspace)
+    calls = []
+
+    def append(self, record):
+        calls.append(1)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(audit.FolderAudit, "append", append)
+    with pytest.raises(keyhome.KeyHomeError, match="disk full"):
+        signing._pin_and_audit(workspace, "ann", "ab" * 32)
+    assert calls == [1] and keyhome.get_pinned_key(workspace, "ann") is None

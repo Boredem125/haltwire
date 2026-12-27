@@ -100,6 +100,7 @@ _CLIXML_PART = re.compile(
     r'(?:<TN RefId="[0-9]+"><T>[^<]*\.PSCustomObject</T><T>System\.Object</T></TN>|<TNRef RefId="[0-9]+" />)'
     r'<MS><I64 N="SourceId">-?[0-9]+</I64><PR N="Record"><AV>(?P<activity>[^<]*)</AV><AI>-?[0-9]+</AI><Nil />'
     r'<PI>-?[0-9]+</PI><PC>-?[0-9]+</PC><T>[A-Za-z]+</T><SR>-?[0-9]+</SR><SD>[^<]*</SD></PR></MS></Obj>', re.I)
+_COLOUR = re.compile(r"\x1b\[[0-9;]{0,40}m")  # version 7 colours its errors. Other codes stay
 _CLIXML_MOST = 1_000_000  # characters
 
 
@@ -133,6 +134,7 @@ def _clixml_text(text: str, at: int, end: int) -> str | None:
         at = part.end()
         raw = part["text"] if part["text"] is not None else part["activity"]
         line = re.sub("_x([0-9A-Fa-f]{4})_", lambda code: chr(int(code[1], 16)), html.unescape(raw))
+        line = _COLOUR.sub("", line)
         if part["text"] is None:
             if line in seen or line == "Preparing modules for first use.":
                 continue

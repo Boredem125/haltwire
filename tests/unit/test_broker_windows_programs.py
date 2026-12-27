@@ -47,6 +47,8 @@ _PROGRESS = _progress()
     ("before\n#< CLIXML\n" + _XML.format(_PROGRESS) + "\nafter", "before\n\nafter"),
     ("#< CLIXML\n" + _XML.format(_PROGRESS + _progress("Copying", ref=1) + _progress("Copying", ref=2)),
      "Progress: Copying\n"),
+    ("#< CLIXML\n" + _XML.format('<S S="Error">_x001B_[31;1mGet-Item: _x001B_[0mno_x001B_[2K x_x000D__x000A_</S>'),
+     "Get-Item: no\x1b[2K x\n"),
     ("plain error", "plain error"), ("", ""),
 ])
 def test_powershell_progress_is_not_an_error(raw, text):
@@ -101,8 +103,9 @@ def test_only_the_output_of_powershell_is_changed(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell")
 @pytest.mark.parametrize(("command", "code", "error"), [
-    ("(Get-Acl .).Owner", 0, ""), ("Get-Item nope_x", 1, "Get-Item : Cannot find path")])
+    ("(Get-Acl .).Owner", 0, ""), ("Get-Item nope_x", 1, "Get-Item: Cannot find path")])
 def test_the_result_of_powershell_is_readable(tmp_path, command, code, error):
+    """PowerShell 7 colours its errors, also when nobody sees them on a screen."""
     import asyncio
 
     from sandbox.connector.broker import FolderBroker
@@ -113,4 +116,6 @@ def test_the_result_of_powershell_is_readable(tmp_path, command, code, error):
         "kind": "command", "request_id": "r1", "command": command, "exec_cwd": str(tmp_path), "root": str(tmp_path),
         "tool_name": "PowerShell", "fp_v": 2, "script": None, "requires_dual": False}, "bob"))
     assert done["exit_code"] == code and "CLIXML" not in done["stderr"], done
-    assert done["stderr"].startswith(error) and bool(done["stderr"]) == bool(error)
+    # Version 5.1 writes "Get-Item : ".
+    assert done["stderr"].replace(" : ", ": ").startswith(error) and bool(done["stderr"]) == bool(error)
+    assert "\x1b" not in done["stderr"]

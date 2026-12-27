@@ -213,6 +213,13 @@ def test_legacy(monkeypatch):
     assert cm._read_hooks()["hooks"]["PreToolUse"] == [{"hooks": [other]}]
 
 
+LOADED = """import ctypes, hashlib, os, ssl, sqlite3
+hashlib.new("sha256"); ssl.create_default_context()
+c = ctypes.CDLL(None); c._dyld_get_image_name.restype = ctypes.c_char_p
+for i in range(c._dyld_image_count()): print(os.path.realpath(c._dyld_get_image_name(i).decode()))
+"""
+
+
 @pytest.mark.timeout(120)
 def test_real_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "interpreter", real_interpreter)
@@ -226,14 +233,22 @@ def test_real_copy(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("open('TRIPPED','w').close(); raise SystemExit(7)")
     started = time.perf_counter()
-    command()
+    out = command()
     duration = time.perf_counter() - started
+    assert ("Warning: ordinary users can change" in out) == (sys.platform == "darwin")
     entry = cm._read_hooks()["hooks"]["PreToolUse"][0]["hooks"][0]
     assert "Program Files" in entry["command"] and "launcher.py" in entry["command"]
     assert start(entry["command"], b'{"hook_event_name":"SessionStart"}', tmp_path) == {}
     assert not (tmp_path / "TRIPPED").exists()
     copied = rt.read_python(next((rt.home() / "runtime").iterdir()))
     assert copied.is_file() and copied.is_relative_to(rt.home())
+    if sys.platform == "darwin":
+        loaded = subprocess.run([str(copied), *rt.FLAGS, "-c", LOADED], cwd=tmp_path, check=True,
+                                capture_output=True, text=True, timeout=30).stdout.splitlines()
+        inside = str(rt.home().resolve())
+        assert any(name.startswith(inside) and "libcrypto" in name for name in loaded), loaded
+        assert [name for name in loaded
+                if not name.startswith((inside, "/usr/lib/", "/System/"))] == []
     assert state.codex() == "locked"
 
     if os.name == "nt":

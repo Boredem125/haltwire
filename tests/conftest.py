@@ -23,6 +23,21 @@ def _key_home_before_the_tests(tmp_path_factory):
         yield
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _local_servers_need_no_name():
+    """HTTPServer looks up the name of 127.0.0.1. On a Mac that can take longer than a test may."""
+    from http.server import HTTPServer
+    from socketserver import TCPServer
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(HTTPServer, "server_bind", server_bind)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _isolated_key_home(tmp_path_factory, monkeypatch):
     """M1 T2 (ADR 0007): signing keys live in a key home outside every workspace. Point it at a

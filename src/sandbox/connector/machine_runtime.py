@@ -20,12 +20,14 @@ from pathlib import Path
 from sandbox.connector import codex_machine as cm
 from sandbox.connector import machine_launcher as launcher
 from sandbox.connector.codex_install import _HOOK_TIMEOUT, _PLAIN_PATH, UnsupportedPathError
+from sandbox.connector.machine_framework import detach, sign
 
 LAUNCHER = Path(launcher.__file__)
 SCRIPTS = LAUNCHER.parent / "scripts"
 REPAIR = "repair.ps1" if os.name == "nt" else "repair.sh"
 FLAGS = ["-I", "-S", "-B"]
 STAGE = ".stage-"
+APP = "Resources/Python.app"  # bin/python3 of a macOS framework starts the program in it
 # (tool, file, refused). No policy can allow the write; no preset refuses the read.
 CHECKS = (("Write", ".sandbox/check", True), ("Read", "public.txt", False))
 
@@ -70,6 +72,11 @@ def tree(folder):
             yield path
 
 
+def framework():
+    """python.org's Python for macOS, or the one of Homebrew."""
+    return sys.platform == "darwin" and bool(sysconfig.get_config_var("PYTHONFRAMEWORK"))
+
+
 def python_files(exe):
     """All possible standard import locations with -I -S, excluding site packages."""
     yield exe
@@ -84,6 +91,12 @@ def python_files(exe):
         lib = exe.parent.parent / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
         for path in lib.parent.glob("libpython*"):
             yield path.resolve(strict=True)
+        if framework():
+            root = exe.parent.parent
+            yield (root / "Python").resolve(strict=True)
+            for path in lib.parent.glob("*.dylib"):
+                yield path.resolve(strict=True)
+            yield from tree(root / APP)
     yield lib
     for path in lib.iterdir():
         if path.name in ("site-packages", "dist-packages"):
@@ -130,13 +143,18 @@ def copy_base(exe, target):
         return target / exe.name
     # Never copy unrelated trees such as /usr. Preserve the base layout.
     lib = tests.parent
-    unused = shutil.ignore_patterns("site-packages", "dist-packages", "__pycache__", "*.pyc")
+    unused = shutil.ignore_patterns("site-packages", "dist-packages", "__pycache__", "*.pyc",
+                                    *(["config-*"] if framework() else []))
     shutil.copytree(lib, target / lib.relative_to(base),
                     ignore=lambda folder, names: set(unused(folder, names)) | without_tests(folder, names))
     (target / "bin").mkdir()
     copied = target / "bin" / exe.name
     shutil.copyfile(exe, copied)
     copied.chmod(0o755)
+    if framework():
+        shutil.copytree(base / APP, target / APP)
+        sign(detach(base, target), environment(target))
+        return copied
     for path in lib.parent.glob("libpython*"):
         if path.is_file():
             shutil.copyfile(path, target / path.relative_to(base))
@@ -154,6 +172,12 @@ def environment(folder):
     return env
 
 
+def fault(exc):
+    """The error, with the last words of a program that failed."""
+    said = getattr(exc, "stderr", None) or b""
+    return f"{type(exc).__name__}: {exc} {said.decode('utf-8', 'replace').strip()[-300:]}".strip()
+
+
 def test_python(exe, root):
     try:
         code = "import json,sys,ctypes; print(json.dumps([sys.executable,json.__file__]))"
@@ -161,11 +185,11 @@ def test_python(exe, root):
                                 cwd=root, capture_output=True, check=True, timeout=20)
         real, library = map(Path, json.loads(result.stdout))
         if not real.samefile(exe) or not library.resolve().is_relative_to(root.resolve()):
-            raise ValueError("copy refers to another installation")
+            raise ValueError(f"copy refers to another installation: {real}, {library}")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise cm.MachineInstallError(
             "Python copy did not start independently. Install a system-wide CPython 3.12+ "
-            "from python.org or your OS package manager") from exc
+            f"from python.org or your OS package manager. {fault(exc)}") from exc
 
 
 def base_python():
@@ -185,12 +209,16 @@ def interpreter(root):
     exe = base_python()
     try:
         return copy_python(exe, root / "python")
-    except (OSError, ValueError, cm.MachineInstallError, subprocess.SubprocessError):
+    except (OSError, ValueError, cm.MachineInstallError, subprocess.SubprocessError) as exc:
         if os.name == "nt":
             raise
         # Some Linux and macOS builds only start from their own place.
         shutil.rmtree(root / "python", ignore_errors=True)
-        verify_python(exe)
+        try:
+            verify_python(exe)
+        except (OSError, cm.MachineInstallError) as open_place:
+            raise cm.MachineInstallError(
+                f"{open_place}, and a protected copy of this Python did not work: {fault(exc)}") from exc
         if Path(sysconfig.get_path("stdlib")).resolve().parent.parent != exe.parent.parent:
             raise
         return exe
@@ -200,7 +228,8 @@ def copy_python(exe, target):
     copied = copy_base(exe, target)
     if os.name != "nt":
         for path in tree(target):
-            path.chmod(0o755 if path.is_dir() or path == copied else 0o644)
+            program = path == copied or path.parent == target / APP / "Contents/MacOS"
+            path.chmod(0o755 if path.is_dir() or program else 0o644)
     verify_python(copied)
     test_python(copied, target)
     # Precompile in the protected copy. -B on normal hook calls prevents
@@ -411,6 +440,13 @@ def prepare(agent, from_source, report):
     root = parent / identity
     python = build_root(parent, root, script)
     report(f"Python from {exe}, running {python}")
+    if sys.platform == "darwin" and python.is_relative_to(root):
+        try:
+            verify_python(exe)
+        except (OSError, cm.MachineInstallError) as exc:
+            report(f"Warning: {exc}. A program of such a user could have changed this Python before now. "
+                   "haltwire made its own protected copy and runs only that. Keep this installation "
+                   "only if you trust the Python it was made from.")
     for filename in (REPAIR, REPAIR.replace("repair", "statusline")):
         path = SCRIPTS / filename
         if filename != REPAIR and not path.exists():

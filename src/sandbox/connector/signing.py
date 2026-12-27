@@ -290,7 +290,7 @@ def _pin_and_audit(layout, reviewer_id: str, public_key_hex: str) -> None:
 
     import time as _time
 
-    from sandbox.connector.audit import FolderAudit
+    from sandbox.connector.audit import FolderAudit, _LockTimeout
 
     try:
         session_id = json.loads(layout.session_file.read_text(encoding="utf-8")).get("session_id", "")
@@ -305,10 +305,16 @@ def _pin_and_audit(layout, reviewer_id: str, public_key_hex: str) -> None:
         "alert": True,
     }
     # Audit FIRST: no audit record -> no pin (fail closed, mirrors _audit_rotation).
-    try:
-        FolderAudit(layout.audit_dir, session_id).append(record)
-    except Exception as exc:  # noqa: BLE001
-        raise keyhome.KeyHomeError(f"cannot record key_pinned in the audit chain: {exc}") from exc
+    # A person waits here, so several windows that register the same key at once may take a while.
+    for last in (False, False, False, False, True):
+        try:
+            FolderAudit(layout.audit_dir, session_id).append(record)
+            break
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, _LockTimeout) and keyhome.get_pinned_key(layout, reviewer_id) is not None:
+                return  # another window was faster
+            if last or not isinstance(exc, _LockTimeout):
+                raise keyhome.KeyHomeError(f"cannot record key_pinned in the audit chain: {exc}") from exc
 
     # Now write the pin; raise on failure so the caller refuses.
     try:
